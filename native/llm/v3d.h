@@ -28,6 +28,7 @@ typedef struct {
     uint32_t nhandles;
     uint64_t jobs;                     /* dispatches queued so far */
     uint32_t perfmon;                  /* attached to every dispatch when nonzero */
+    uint32_t submit_handle;            /* when nonzero, the only BO listed per dispatch */
 } v3d_dev;
 
 int v3d_open(v3d_dev *d);
@@ -40,6 +41,12 @@ void v3d_bo_free(v3d_dev *d, v3d_bo *bo);
  * QPUs. Jobs on one fd run in submission
  * order, so a chain of dispatches needs no extra synchronisation. Returns 0 or -errno. */
 int v3d_dispatch(v3d_dev *d, uint32_t code, uint32_t unif, uint32_t batches);
+
+/* List only `bo` in later dispatches. The kernel locks every listed BO per submit (9 BOs: 9.5 us
+ * submit, 50 us round trip; 1 BO: 7.1 / 45 us, tests/probe_rtt.c). Safe when no BO is freed while
+ * a job runs: v3d BOs stay pinned and GPU-mapped from creation to free, and jobs on the one CSD
+ * queue run in submission order. */
+void v3d_submit_list_only(v3d_dev *d, const v3d_bo *bo);
 
 /* Raw dispatch with an explicit workgroup/supergroup layout (bring-up experiments). */
 int v3d_dispatch_cfg(v3d_dev *d, uint32_t code, uint32_t unif, uint32_t wg_x, uint32_t wg_size, uint32_t wgs_per_sg,

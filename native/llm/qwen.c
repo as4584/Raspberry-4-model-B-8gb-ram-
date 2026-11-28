@@ -254,6 +254,7 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
         v3d_bo_new(&m->dev, &m->pxbo, m->pf_x_stride * QWEN_PREFILL_MAX) ||
         v3d_bo_new(&m->dev, &m->pobo, m->pf_o_stride * QWEN_PREFILL_MAX))
         return err_out(err, errlen, "GPU memory allocation failed", NULL);
+    v3d_submit_list_only(&m->dev, &m->obo); /* the BO every job writes */
     memcpy(m->code.cpu, k4, kb4);
     memcpy((uint8_t *)m->code.cpu + 32768, k8, kb8); /* rpl-8 kernel at +32 KiB */
 
@@ -910,11 +911,20 @@ static const float *prefill_chunk(qwen *m, const int *tok, uint32_t T, int want_
         embed_row(m, tok[t], PB.X + (size_t)t * D);
     for (uint32_t l = 0; l < m->n_layer; l++) {
         qlayer *L = &m->L[l];
+        if (want_logits && l + 1 == m->n_layer) {
+            /* The GPU sat idle through the CPU prefill and its first job after >= 100 ms idle runs
+             * ~2 ms slow. A throwaway q|k|v GEMV now (stale input, output unused) overlaps this layer's
+             * CPU work so the lm_head below starts warm. */
+            v3d_dispatch(&m->dev, m->code.gpu + (m->L[0].qkv.sh.rpl == 8 ? 32768u : 0u),
+                         m->ubo.gpu + m->L[0].qkv.unif_off, 8);
+        }
+#pragma omp parallel for schedule(static) if (T >= 32) /* a region costs ~50 us; serial wins for a turn */
         for (uint32_t t = 0; t < T; t++)
             rmsnorm(PB.H + (size_t)t * D, PB.X + (size_t)t * D, L->attn_norm, D, m->eps);
         q8_quant_rows(PB.H, T, D, PB.XQ);
         q40_rows wqkv = {{L->wq, L->wk, L->wv}, {D, kvd, kvd}, 3};
         gemm_t(m, &wqkv, Q, D, PB.XQ, T, PB.QKV, Q);
+#pragma omp parallel for schedule(static) if (T >= 32)
         for (uint32_t t = 0; t < T; t++) {
             float *row = PB.QKV + (size_t)t * Q;
             for (uint32_t i = 0; i < Q; i++)
@@ -939,8 +949,11 @@ static const float *prefill_chunk(qwen *m, const int *tok, uint32_t T, int want_
         q8_quant_rows(PB.ATT, T, D, PB.XQ);
         q40_rows wo = {{L->wo}, {D}, 1};
         gemm_t(m, &wo, D, D, PB.XQ, T, PB.H, D);
-        for (size_t i = 0; i < (size_t)T * D; i++)
-            PB.X[i] += PB.H[i];
+#pragma omp parallel for schedule(static) if (T >= 32)
+        for (uint32_t t = 0; t < T; t++)
+            for (uint32_t i = 0; i < D; i++)
+                PB.X[(size_t)t * D + i] += PB.H[(size_t)t * D + i];
+#pragma omp parallel for schedule(static) if (T >= 32)
         for (uint32_t t = 0; t < T; t++)
             rmsnorm(PB.H + (size_t)t * D, PB.X + (size_t)t * D, L->ffn_norm, D, m->eps);
         q8_quant_rows(PB.H, T, D, PB.XQ);
@@ -969,8 +982,10 @@ static const float *prefill_chunk(qwen *m, const int *tok, uint32_t T, int want_
             if (di)
                 split_gpu_collect(m, &L->down, g, T, PB.H, D);
         }
-        for (size_t i = 0; i < (size_t)T * D; i++)
-            PB.X[i] += PB.H[i];
+#pragma omp parallel for schedule(static) if (T >= 32)
+        for (uint32_t t = 0; t < T; t++)
+            for (uint32_t i = 0; i < D; i++)
+                PB.X[(size_t)t * D + i] += PB.H[(size_t)t * D + i];
     }
     m->pos = pos0 + T;
     m->st.tokens += T;

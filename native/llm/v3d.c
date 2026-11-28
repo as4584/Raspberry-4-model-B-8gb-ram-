@@ -118,8 +118,8 @@ int v3d_dispatch_cfg(v3d_dev *d, uint32_t code, uint32_t unif, uint32_t wg_x, ui
     s.cfg[4] = num_batches - 1; /* V3D 4.2 takes the batch count minus one */
     s.cfg[5] = code;            /* single-threaded QPU programs, NaNs not propagated */
     s.cfg[6] = unif;
-    s.bo_handles = (uint64_t)(uintptr_t)d->handles;
-    s.bo_handle_count = d->nhandles;
+    s.bo_handles = (uint64_t)(uintptr_t)(d->submit_handle ? &d->submit_handle : d->handles);
+    s.bo_handle_count = d->submit_handle ? 1 : d->nhandles;
     s.out_sync = d->sync;
     s.perfmon_id = d->perfmon;
     int r = xioctl(d->fd, DRM_IOCTL_V3D_SUBMIT_CSD, &s);
@@ -127,6 +127,8 @@ int v3d_dispatch_cfg(v3d_dev *d, uint32_t code, uint32_t unif, uint32_t wg_x, ui
         d->jobs++;
     return r;
 }
+
+void v3d_submit_list_only(v3d_dev *d, const v3d_bo *bo) { d->submit_handle = bo ? bo->handle : 0; }
 
 int v3d_dispatch(v3d_dev *d, uint32_t code, uint32_t unif, uint32_t batches)
 {

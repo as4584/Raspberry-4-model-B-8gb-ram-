@@ -3,12 +3,13 @@
 
 #include <arm_neon.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 void q8_quant_rows(const float *x, uint32_t T, uint32_t K, q8blk *out)
 {
     const uint32_t nb = K / 32;
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if (T * nb >= 1024) /* small inputs: a region costs more */
     for (uint32_t t = 0; t < T; t++)
         for (uint32_t g = 0; g < nb; g++) {
             const float *v = x + (size_t)t * K + g * 32;
@@ -60,7 +61,8 @@ static inline int32x4_t dot4(const int8x16_t wl[4], const int8x16_t wh[4], int8x
 }
 
 /* 4 rows x up to 8 tokens; acc[t] lanes = the 4 rows. Two tokens per step for overlap. */
-static void tile_4x8(const uint8_t *const rows[4], uint32_t nb, const q8blk *X, uint32_t ldx, uint32_t nt,
+/* X element (token t, block g) is X[g * gs + t * ts] */
+static void tile_4x8(const uint8_t *const rows[4], uint32_t nb, const q8blk *X, size_t gs, size_t ts, uint32_t nt,
                      float *Y, uint32_t ldy, uint32_t r0)
 {
     float32x4_t acc[8];
@@ -81,14 +83,14 @@ static void tile_4x8(const uint8_t *const rows[4], uint32_t nb, const q8blk *X, 
         const float32x4_t dwv = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(dh)));
         uint32_t t = 0;
         for (; t + 2 <= nt; t += 2) {
-            const q8blk *xa = &X[(size_t)t * ldx + g], *xb = &X[(size_t)(t + 1) * ldx + g];
+            const q8blk *xa = &X[g * gs + t * ts], *xb = xa + ts;
             int32x4_t sa = dot4(wl, wh, vld1q_s8(xa->q), vld1q_s8(xa->q + 16));
             int32x4_t sb = dot4(wl, wh, vld1q_s8(xb->q), vld1q_s8(xb->q + 16));
             acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(sa), vmulq_n_f32(dwv, xa->d));
             acc[t + 1] = vfmaq_f32(acc[t + 1], vcvtq_f32_s32(sb), vmulq_n_f32(dwv, xb->d));
         }
         if (t < nt) {
-            const q8blk *xa = &X[(size_t)t * ldx + g];
+            const q8blk *xa = &X[g * gs + t * ts];
             int32x4_t sa = dot4(wl, wh, vld1q_s8(xa->q), vld1q_s8(xa->q + 16));
             acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(sa), vmulq_n_f32(dwv, xa->d));
         }
@@ -102,6 +104,30 @@ void gemm_q40_q8(const q40_rows *W, uint32_t R, uint32_t K, const q8blk *X, uint
     const uint32_t nb = K / 32;
     const size_t rb = (size_t)nb * 18;
     const uint32_t ngroups = R / 4;
+    /* Wide rows (down_proj: K = 4864): 8 tokens' activations (8 x 5 KB) do not fit L1 next to the
+     * weights and a tile walked them as 8 strided streams (19 vs 25 GMAC/s at 13 tokens). Repack
+     * each 8-token group block-major, [g][t], so a tile reads one sequential stream. */
+    const int repack = T > 1 && (size_t)nb * 8 * sizeof(q8blk) > 16384;
+    static q8blk *pk;
+    static size_t pk_cap;
+    const size_t need = (size_t)T * nb;
+    if (repack && need > pk_cap) {
+        free(pk);
+        pk = malloc(need * sizeof *pk);
+        pk_cap = pk ? need : 0;
+    }
+    const q8blk *Xs = X;
+    if (repack && pk) {
+        for (uint32_t t0 = 0; t0 < T; t0 += 8) {
+            const uint32_t nt = T - t0 < 8 ? T - t0 : 8;
+            q8blk *dst = pk + (size_t)t0 * nb;
+            for (uint32_t g = 0; g < nb; g++)
+                for (uint32_t t = 0; t < nt; t++)
+                    dst[(size_t)g * nt + t] = X[(size_t)(t0 + t) * nb + g];
+        }
+        Xs = pk;
+    }
+    const int packed = Xs != X;
 #pragma omp parallel for schedule(static)
     for (uint32_t gi = 0; gi < ngroups; gi++) {
         const uint32_t r0 = gi * 4;
@@ -110,7 +136,8 @@ void gemm_q40_q8(const q40_rows *W, uint32_t R, uint32_t K, const q8blk *X, uint
             rows[i] = row_at(W, r0 + (uint32_t)i, rb);
         for (uint32_t t0 = 0; t0 < T; t0 += 8) {
             uint32_t nt = T - t0 < 8 ? T - t0 : 8;
-            tile_4x8(rows, nb, X + (size_t)t0 * nb, nb, nt, Y + (size_t)t0 * ldy, ldy, r0);
+            tile_4x8(rows, nb, Xs + (size_t)t0 * nb, packed ? nt : 1, packed ? 1 : nb, nt, Y + (size_t)t0 * ldy, ldy,
+                     r0);
         }
     }
 }

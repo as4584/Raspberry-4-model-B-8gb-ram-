@@ -23,7 +23,7 @@ static uint16_t f2h(float f)
     return u;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     const uint32_t shapes[][2] = {{1152, 896}, {9728, 896}, {896, 4864}};
     srand(1);
@@ -36,7 +36,12 @@ int main(void)
             for (int j = 0; j < 16; j++)
                 W[i * 18 + 2 + j] = (uint8_t)rand();
         }
-        for (uint32_t T = 8; T <= 64; T *= 2) {
+        static const uint32_t Ts_default[] = {8, 16, 32, 64}, Ts_sweep[] = {1, 2, 4, 6, 8, 10, 12, 13, 16, 19, 24, 64};
+        const int sweep = argc > 1 && argv[1][0] == 's';
+        const uint32_t *Ts = sweep ? Ts_sweep : Ts_default;
+        const unsigned nT = sweep ? sizeof Ts_sweep / sizeof *Ts_sweep : sizeof Ts_default / sizeof *Ts_default;
+        for (unsigned ti = 0; ti < nT; ti++) {
+            const uint32_t T = Ts[ti];
             float *x = malloc((size_t)T * K * 4), *Y = malloc((size_t)T * R * 4);
             for (size_t i = 0; i < (size_t)T * K; i++)
                 x[i] = (rand() % 2001 - 1000) / 1000.0f;
