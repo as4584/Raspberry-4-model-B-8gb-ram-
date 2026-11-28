@@ -1,0 +1,8 @@
+qpu_asm/assembler.py
+  Copyright (c) 2016 Broadcom
+  Copyright (c) 2019-2020 Idein Inc.
+  MIT License (full text at the top of assembler.py).
+  Source: https://github.com/Idein/py-videocore6 (src/_videocore6/assembler.py)
+  Commit: 175741a389348a739a7d2bf559b9d302d7e390a9
+  Local change: the one-line `from _videocore6 import pack_unpack` import is replaced
+  by an inline copy of that 6-line helper (also MIT, same upstream __init__.py).
