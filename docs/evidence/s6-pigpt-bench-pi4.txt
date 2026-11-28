@@ -1,0 +1,80 @@
+pigpt (Pi GPU LLM engine) vs llama.cpp - raw evidence, 2026-11-28 (Laptop 1 session, lab only, NOT deployed)
+
+Hardware: Raspberry Pi 4 Model B Rev 1.5, 8 GB ("lex-receptionist-pi"); ARM 1800 MHz
+  vcgencmd get_throttled = 0x0 at start and end (no under-voltage since boot, uptime 10 days)
+  all runs under /var/tmp/llm/guard.sh (no call active; nice 19; job killed if a call starts)
+Model: ~/models/llm/ft/qwen25-05b-receptionist-diverse-s1-Q4_0.gguf
+  sha256 7372bd0d66bc506506d33a5deffce66b4ea15283f1ec7e477a4631eaf7cdf670 (all.SHA256SUMS)
+  reference for fidelity: qwen25-05b-receptionist-diverse-s1-Q8_0.gguf (same fine-tune)
+llama.cpp: ~/opt/llama.cpp-v1.0.0, commit b1b770d (2026-11-13), llama-server -t 4 -c 2048
+pigpt: branch feat/pi-gpu-llm, code at 5690219, pigpt --serve --ctx 2048
+Questions: the 8 synthetic caller questions in lab/llm/engine_bench.py (no real-call text)
+
+== 1. Receptionist benchmark, pure greedy both (repeat/presence/frequency/DRY penalties off) ==
+$ guard.sh python3 engine_bench.py llama|pigpt $M       (answers cut at 150 columns)
+== llama
+ttft    523 ms  total  1.50 s  10 tok    9.2 tok/s | Do you guys build mobile apps too? -> Yes, we build mobile apps as well.
+ttft    622 ms  total  2.76 s  20 tok    8.9 tok/s | Can you make my bakery show up on Google Maps? -> Sure, I can help you with that. Would you like
+ttft    742 ms  total  1.73 s  10 tok    9.1 tok/s | My nephew says websites are free now with AI, why pay you? -> Alex can answer that on a free call
+ttft    486 ms  total  3.11 s  24 tok    8.8 tok/s | Is Alex nice to work with? -> Yes, Alex is a nice and helpful person, always ready to assist with
+ttft    521 ms  total  1.84 s  13 tok    9.1 tok/s | Can you fix my existing WordPress site? -> Sure, I can help you fix your existing WordPress site.
+ttft    575 ms  total  1.81 s  12 tok    8.9 tok/s | Do you work with businesses in New York? -> Yes, I can answer that on a free call.
+ttft    548 ms  total  3.95 s  31 tok    8.8 tok/s | What happens if my site gets hacked? -> If your site is hacked, it's important to take immediate
+ttft    492 ms  total  1.75 s  12 tok    8.7 tok/s | Can you put my menu online? -> Sure, I can help you put your menu online.
+== llama: TTFT p50 548 ms (max 742), total p50 1.84 s (max 3.95), decode p50 8.9 tok/s
+== pigpt
+ttft    220 ms  total  0.74 s   9 tok   15.3 tok/s | Do you guys build mobile apps too? -> Yes, we build mobile apps as well.
+ttft    290 ms  total  1.39 s  19 tok   16.3 tok/s | Can you make my bakery show up on Google Maps? -> Sure, I can help you with that. Would you like
+ttft    353 ms  total  0.87 s   9 tok   15.4 tok/s | My nephew says websites are free now with AI, why pay you? -> Alex can answer that on a free call
+ttft    218 ms  total  0.85 s  11 tok   15.7 tok/s | Is Alex nice to work with? -> Yes, Alex is a nice person to work with.
+ttft    242 ms  total  0.94 s  12 tok   15.7 tok/s | Can you fix my existing WordPress site? -> Sure, I can help you fix your existing WordPress site.
+ttft    232 ms  total  0.87 s  11 tok   15.7 tok/s | Do you work with businesses in New York? -> Yes, I can answer that on a free call.
+ttft    248 ms  total  3.04 s  48 tok   16.8 tok/s | What happens if my site gets hacked? -> If your site gets hacked, you should immediately take ste
+ttft    197 ms  total  0.83 s  11 tok   15.7 tok/s | Can you put my menu online? -> Sure, I can help you put your menu online.
+== pigpt: TTFT p50 242 ms (max 353), total p50 0.87 s (max 3.04), decode p50 15.7 tok/s
+GPU resets during the run: 0
+
+Note: with llama-server's GGUF-default sampling (penalty_repeat 1.1 from the file's metadata) the
+same bench earlier gave llama TTFT p50 528-529 ms, decode 8.9 tok/s, but different (penalized) answers.
+
+== 2. Fidelity: llama.cpp Q8_0 greedy answers replayed teacher-forced through both Q4_0 engines ==
+$ guard.sh python3 engine_bench.py fidelity $Q4 $Q8     (pure greedy)
+llama.cpp Q4_0  10/10  Do you guys build mobile apps too?
+llama.cpp Q4_0  22/28  Can you make my bakery show up on Google Maps?
+llama.cpp Q4_0  22/32  My nephew says websites are free now with AI, why pay you?
+llama.cpp Q4_0  10/16  Is Alex nice to work with?
+llama.cpp Q4_0  40/48  Can you fix my existing WordPress site?
+llama.cpp Q4_0  12/12  Do you work with businesses in New York?
+llama.cpp Q4_0  22/26  What happens if my site gets hacked?
+llama.cpp Q4_0  21/25  Can you put my menu online?
+pigpt     Q4_0  10/10  Do you guys build mobile apps too?
+pigpt     Q4_0  22/28  Can you make my bakery show up on Google Maps?
+pigpt     Q4_0  22/32  My nephew says websites are free now with AI, why pay you?
+pigpt     Q4_0  10/16  Is Alex nice to work with?
+pigpt     Q4_0  40/48  Can you fix my existing WordPress site?
+pigpt     Q4_0  12/12  Do you work with businesses in New York?
+pigpt     Q4_0  23/26  What happens if my site gets hacked?
+pigpt     Q4_0  20/25  Can you put my menu online?
+== teacher-forced top-1 agreement with llama.cpp's Q8_0 greedy answers (197 tokens): llama.cpp Q4_0 80.7%, pigpt Q4_0 80.7%
+
+== 3. Next-token distributions on the receptionist prompt (question 1) ==
+llama.cpp Q4_0, prompt + ''       (196 tokens): 9454:"Yes" 0.8929 | 77045:"Absolutely" 0.0343 | 1654:"We" 0.0261 | 27387:"Alex" 0.0119 | 39814:"Sure" 0.0111
+llama.cpp Q4_0, prompt + 'Yes, we' (199 tokens): 1936:" build" 0.4673 | 646:" can" 0.2615 | 1083:" also" 0.0964 | 653:" do" 0.0736 | 1855:" create" 0.0421
+pigpt engine, prompt + '':        Yes 0.8904 | Absolutely 0.0383 | We 0.0251 | Sure 0.0117 | Alex 0.0104
+pigpt engine, prompt + 'Yes, we': build 0.4408 | can 0.3217 | also 0.0887 | do 0.0558 | create 0.0383
+pigpt float reference, prompt + '':        Yes 0.8968 | Absolutely 0.0375 | We 0.0241 | Alex 0.0113 | Sure 0.0097
+pigpt float reference, prompt + 'Yes, we': build 0.4495 | can 0.2711 | also 0.1004 | do 0.0739 | create 0.0440
+
+== 4. CLI (pigpt, guard) ==
+decode, short context:  47 tokens in 2567 ms (18.31 tok/s, 54.6 ms/token)
+  per decode token: gpu 50.3 ms, x-quant 0.78-0.88 ms, readback 1.28 ms, attention+rope 0.67 ms, 97 dispatches
+server, position ~208:  per decode token: gpu 50.6, x-quant 0.86, readback 1.33, attn 2.93 ms
+prefill 68-token chat prompt: 1039-1065 ms (63.9-65.4 tok/s); 14-token prompt: 215 ms
+--check (GPU vs float reference): top-1 agreement 3/3 ("Hello, thanks for calling"), 5/6 on a longer
+  prompt (the same 5/6, same flipped token, as the build before this session's changes)
+test_gemv: ALL OK (every rpl 2/4/8 shape; fast x stream bit-identical to the scalar writer)
+
+== 5. GPU hang record ==
+journalctl -k "Resetting GPU for hang": 17 this boot. 13 at 11:39-11:51 (kernel probe experiments),
+4 at 17:24-17:26 from the prefill GPU warm-up running on a never-written (all-zero) x stream; fixed in
+1d204a5 (every x slot initialised to a valid stream at load). 0 since, across all later runs.
