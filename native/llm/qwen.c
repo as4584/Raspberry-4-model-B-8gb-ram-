@@ -484,10 +484,28 @@ static inline float32x4_t exp_ps(float32x4_t x)
     return vmulq_f32(y, vreinterpretq_f32_s32(n));
 }
 
-/* act[i] = silu(g[i]) * u[i] */
+static inline float32x4_t silu_ps(float32x4_t g) /* g / (1 + e^-g); reciprocal estimate + 2 Newton steps */
+{
+    const float32x4_t d = vaddq_f32(vdupq_n_f32(1.0f), exp_ps(vnegq_f32(g)));
+    float32x4_t r = vrecpeq_f32(d);
+    r = vmulq_f32(r, vrecpsq_f32(d, r));
+    r = vmulq_f32(r, vrecpsq_f32(d, r));
+    return vmulq_f32(g, r);
+}
+
+/* act[i] = silu(g[i]) * u[i]. Four independent vectors per step: the exp polynomial is one long
+ * dependency chain, and one vector at a time ran at 8.4 ns/element vs 4.9 (tests/bench_swiglu.c). */
 static void swiglu(float *act, const float *g, const float *u, uint32_t n)
 {
     uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const float32x4_t s0 = silu_ps(vld1q_f32(g + i)), s1 = silu_ps(vld1q_f32(g + i + 4));
+        const float32x4_t s2 = silu_ps(vld1q_f32(g + i + 8)), s3 = silu_ps(vld1q_f32(g + i + 12));
+        vst1q_f32(act + i, vmulq_f32(s0, vld1q_f32(u + i)));
+        vst1q_f32(act + i + 4, vmulq_f32(s1, vld1q_f32(u + i + 4)));
+        vst1q_f32(act + i + 8, vmulq_f32(s2, vld1q_f32(u + i + 8)));
+        vst1q_f32(act + i + 12, vmulq_f32(s3, vld1q_f32(u + i + 12)));
+    }
     for (; i + 4 <= n; i += 4) {
         float32x4_t gv = vld1q_f32(g + i);
         float32x4_t e = exp_ps(vnegq_f32(gv));
