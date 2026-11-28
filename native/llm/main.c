@@ -316,6 +316,12 @@ int main(int argc, char **argv)
         lg = qwen_prefill(&m, toks, (uint32_t)n_prompt);
     double tp1 = now_ms();
     qwen_stats ps = m.st;
+    if (!quiet && !gpu_prefill)
+        fprintf(stderr, "prefill phases: gemm %.0f ms, attention %.0f ms, gpu submit %.0f ms, gpu wait %.0f ms, "
+                        "gpu readback %.0f ms, other %.0f ms\n",
+                ps.pf_gemm_ns / 1e6, ps.pf_attn_ns / 1e6, ps.pf_submit_ns / 1e6, ps.pf_wait_ns / 1e6,
+                ps.pf_read_ns / 1e6,
+                (tp1 - tp0) - (ps.pf_gemm_ns + ps.pf_attn_ns + ps.pf_submit_ns + ps.pf_wait_ns + ps.pf_read_ns) / 1e6);
     memset(&m.st, 0, sizeof m.st);
     int next = qwen_pick(&m, lg, 16), produced = 0;
     double tfirst = tp1;

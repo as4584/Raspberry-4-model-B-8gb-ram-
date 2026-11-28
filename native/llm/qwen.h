@@ -30,11 +30,18 @@ typedef struct {
     const uint8_t *wq, *wk, *wv, *wo, *wg, *wu, *wd; /* Q4_0 rows in the GGUF mapping (CPU prefill) */
 } qlayer;
 
+/* Prefill split: the GPU runs the first gpu_items items of a matrix (whole row groups) for every
+ * prompt token while the CPU's batched GEMM does the remaining rows. */
+typedef struct {
+    uint32_t gu_items, down_items; /* 0 = CPU only */
+} qsplit;
+
 enum { SLOT_QKV, SLOT_O, SLOT_GU, SLOT_DOWN, SLOT_LM, SLOT_N };
 
 typedef struct {
     double gpu_ns, cpu_ns, quant_ns, read_ns, attn_ns; /* per-phase totals since reset */
     double slot_gpu_ns[5];                             /* GPU time per matrix kind (SLOT_*) */
+    double pf_submit_ns, pf_gemm_ns, pf_wait_ns, pf_read_ns, pf_attn_ns, pf_other_ns; /* prefill phases */
     uint64_t tokens, dispatches;
 } qwen_stats;
 
@@ -43,7 +50,9 @@ typedef struct {
     float eps, rope_base;
     gguf_file g;
     v3d_dev dev;
-    v3d_bo code, wbo, sbo, ubo, xbo, obo;
+    v3d_bo code, wbo, sbo, ubo, xbo, obo, pxbo, pobo; /* pxbo/pobo: per-token streams for split prefill */
+    uint32_t pf_unif_off, pf_x_stride, pf_o_stride;
+    qsplit split;
     uint32_t x_off[SLOT_N], o_off[SLOT_N];
     qlayer L[QWEN_MAX_LAYERS];
     qmat lm;

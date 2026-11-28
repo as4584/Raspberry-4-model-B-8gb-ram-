@@ -37,7 +37,29 @@ static inline const uint8_t *row_at(const q40_rows *W, uint32_t r, size_t rb)
     return 0;
 }
 
-/* 4 rows x up to 8 tokens; acc[t] lanes = the 4 rows */
+/* dot of 4 weight rows (lo = elements 0..15, hi = 16..31) with one token's block: int32x4 [r0..r3] */
+static inline int32x4_t dot4(const int8x16_t wl[4], const int8x16_t wh[4], int8x16_t xl, int8x16_t xh)
+{
+    int16x8_t p0 = vmull_s8(vget_low_s8(wl[0]), vget_low_s8(xl));
+    int16x8_t p1 = vmull_s8(vget_low_s8(wl[1]), vget_low_s8(xl));
+    int16x8_t p2 = vmull_s8(vget_low_s8(wl[2]), vget_low_s8(xl));
+    int16x8_t p3 = vmull_s8(vget_low_s8(wl[3]), vget_low_s8(xl));
+    p0 = vmlal_high_s8(p0, wl[0], xl);
+    p1 = vmlal_high_s8(p1, wl[1], xl);
+    p2 = vmlal_high_s8(p2, wl[2], xl);
+    p3 = vmlal_high_s8(p3, wl[3], xl);
+    p0 = vmlal_s8(p0, vget_low_s8(wh[0]), vget_low_s8(xh));
+    p1 = vmlal_s8(p1, vget_low_s8(wh[1]), vget_low_s8(xh));
+    p2 = vmlal_s8(p2, vget_low_s8(wh[2]), vget_low_s8(xh));
+    p3 = vmlal_s8(p3, vget_low_s8(wh[3]), vget_low_s8(xh));
+    p0 = vmlal_high_s8(p0, wh[0], xh); /* |lane| <= 4 * 8 * 127 */
+    p1 = vmlal_high_s8(p1, wh[1], xh);
+    p2 = vmlal_high_s8(p2, wh[2], xh);
+    p3 = vmlal_high_s8(p3, wh[3], xh);
+    return vpaddlq_s16(vpaddq_s16(vpaddq_s16(p0, p1), vpaddq_s16(p2, p3)));
+}
+
+/* 4 rows x up to 8 tokens; acc[t] lanes = the 4 rows. Two tokens per step for overlap. */
 static void tile_4x8(const uint8_t *const rows[4], uint32_t nb, const q8blk *X, uint32_t ldx, uint32_t nt,
                      float *Y, uint32_t ldy, uint32_t r0)
 {
@@ -57,20 +79,18 @@ static void tile_4x8(const uint8_t *const rows[4], uint32_t nb, const q8blk *X, 
             wh[i] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), s8); /* elements 16..31 */
         }
         const float32x4_t dwv = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(dh)));
-        for (uint32_t t = 0; t < nt; t++) {
-            const q8blk *xb = &X[(size_t)t * ldx + g];
-            const int8x16_t xl = vld1q_s8(xb->q), xh = vld1q_s8(xb->q + 16);
-            int16x8_t p[4];
-            for (int i = 0; i < 4; i++) {
-                int16x8_t a = vmull_s8(vget_low_s8(wl[i]), vget_low_s8(xl));
-                a = vmlal_s8(a, vget_high_s8(wl[i]), vget_high_s8(xl));
-                a = vmlal_s8(a, vget_low_s8(wh[i]), vget_low_s8(xh));
-                a = vmlal_s8(a, vget_high_s8(wh[i]), vget_high_s8(xh));
-                p[i] = a; /* |lane| <= 4 * 8 * 127 */
-            }
-            int16x8_t p01 = vpaddq_s16(p[0], p[1]), p23 = vpaddq_s16(p[2], p[3]);
-            int32x4_t s = vpaddlq_s16(vpaddq_s16(p01, p23)); /* [row0 row1 row2 row3] */
-            acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(s), vmulq_n_f32(dwv, xb->d));
+        uint32_t t = 0;
+        for (; t + 2 <= nt; t += 2) {
+            const q8blk *xa = &X[(size_t)t * ldx + g], *xb = &X[(size_t)(t + 1) * ldx + g];
+            int32x4_t sa = dot4(wl, wh, vld1q_s8(xa->q), vld1q_s8(xa->q + 16));
+            int32x4_t sb = dot4(wl, wh, vld1q_s8(xb->q), vld1q_s8(xb->q + 16));
+            acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(sa), vmulq_n_f32(dwv, xa->d));
+            acc[t + 1] = vfmaq_f32(acc[t + 1], vcvtq_f32_s32(sb), vmulq_n_f32(dwv, xb->d));
+        }
+        if (t < nt) {
+            const q8blk *xa = &X[(size_t)t * ldx + g];
+            int32x4_t sa = dot4(wl, wh, vld1q_s8(xa->q), vld1q_s8(xa->q + 16));
+            acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(sa), vmulq_n_f32(dwv, xa->d));
         }
     }
     for (uint32_t t = 0; t < nt; t++)

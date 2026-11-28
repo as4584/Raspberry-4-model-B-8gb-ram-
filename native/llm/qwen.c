@@ -223,9 +223,27 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
         xo += (xw[s] * 4u + 4095u) & ~4095u;
         oo += (ow[s] * 4u + 4095u) & ~4095u;
     }
+    /* split prefill: GPU share of gate_up / down in whole row groups (~30%: the GPU runs one token
+     * per dispatch at ~2.3x the CPU GEMM's time per row, measured). PIGPT_SPLIT=0 disables. */
+    {
+        const char *e = getenv("PIGPT_SPLIT");
+        float f = e ? (float)atof(e) : 0.0f; /* off: CPU GEMM and GPU share one memory bus; measured slower */
+        uint32_t gug = m->L[0].gu.sh.items / m->L[0].gu.sh.slices, dg = m->L[0].down.sh.items / m->L[0].down.sh.slices;
+        m->split.gu_items = (uint32_t)(f * (float)gug + 0.5f) * m->L[0].gu.sh.slices;
+        m->split.down_items = (uint32_t)(f * (float)dg + 0.5f) * m->L[0].down.sh.slices;
+    }
+    m->pf_x_stride = (q4_stream_words(&m->L[0].down.sh) * 4u + 255u) & ~255u;
+    if ((q4_stream_words(&m->L[0].gu.sh) * 4u + 255u) / 256u * 256u > m->pf_x_stride)
+        m->pf_x_stride = (q4_stream_words(&m->L[0].gu.sh) * 4u + 255u) & ~255u;
+    m->pf_o_stride = (m->L[0].gu.sh.rows * m->L[0].gu.sh.slices * 4u + 255u) & ~255u;
+    if (m->L[0].down.sh.rows * m->L[0].down.sh.slices * 4u > m->pf_o_stride)
+        m->pf_o_stride = (m->L[0].down.sh.rows * m->L[0].down.sh.slices * 4u + 255u) & ~255u;
+    m->pf_unif_off = u_used;
     if (v3d_bo_new(&m->dev, &m->code, 65536) || v3d_bo_new(&m->dev, &m->wbo, w_used) ||
-        v3d_bo_new(&m->dev, &m->sbo, s_used) || v3d_bo_new(&m->dev, &m->ubo, u_used + 4096) ||
-        v3d_bo_new(&m->dev, &m->xbo, xo) || v3d_bo_new(&m->dev, &m->obo, oo))
+        v3d_bo_new(&m->dev, &m->sbo, s_used) || v3d_bo_new(&m->dev, &m->ubo, u_used + 64u * QWEN_PREFILL_MAX + 4096) ||
+        v3d_bo_new(&m->dev, &m->xbo, xo) || v3d_bo_new(&m->dev, &m->obo, oo) ||
+        v3d_bo_new(&m->dev, &m->pxbo, m->pf_x_stride * QWEN_PREFILL_MAX) ||
+        v3d_bo_new(&m->dev, &m->pobo, m->pf_o_stride * QWEN_PREFILL_MAX))
         return err_out(err, errlen, "GPU memory allocation failed", NULL);
     memcpy(m->code.cpu, k4, kb4);
     memcpy((uint8_t *)m->code.cpu + 32768, k8, kb8); /* rpl-8 kernel at +32 KiB */
@@ -366,6 +384,8 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
 void qwen_free(qwen *m)
 {
     if (m->dev.fd > 0) {
+        v3d_bo_free(&m->dev, &m->pobo);
+        v3d_bo_free(&m->dev, &m->pxbo);
         v3d_bo_free(&m->dev, &m->obo);
         v3d_bo_free(&m->dev, &m->xbo);
         v3d_bo_free(&m->dev, &m->ubo);
@@ -690,6 +710,60 @@ static int pb_need(const qwen *m, uint32_t T)
     return !PB.X || !PB.H || !PB.QKV || !PB.ATT || !PB.GU || !PB.A || !PB.XQ;
 }
 
+/* Queue the GPU's share (first `items` items) of matrix mt for every token row of in[T][K]. */
+static void split_gpu_submit(qwen *m, const qmat *mt, uint32_t items, const float *in, uint32_t T)
+{
+    const uint64_t t0 = v3d_now_ns();
+    const uint32_t K = mt->sh.cols;
+    for (uint32_t t = 0; t < T; t++) {
+        uint32_t *xs = (uint32_t *)((uint8_t *)m->pxbo.cpu + (size_t)t * m->pf_x_stride);
+        q4_quant_x(&mt->sh, in + (size_t)t * K, xs, NULL, NULL);
+        uint32_t *u = (uint32_t *)((uint8_t *)m->ubo.cpu + m->pf_unif_off + 64u * t);
+        q4_uniforms(&mt->sh, u, m->wbo.gpu + mt->w_off, m->sbo.gpu + mt->s_off, m->pxbo.gpu + t * m->pf_x_stride,
+                    m->pobo.gpu + t * m->pf_o_stride);
+        u[0] = items;
+        __asm__ volatile("dsb sy" ::: "memory");
+        v3d_dispatch(&m->dev, m->code.gpu + (mt->sh.rpl == 8 ? 32768u : 0u), m->ubo.gpu + m->pf_unif_off + 64u * t,
+                     8);
+    }
+    m->st.pf_submit_ns += (double)(v3d_now_ns() - t0);
+}
+
+/* Wait for the queued split jobs and copy rows [0, rows) of each token's result into Y[t*ldy]. */
+static void split_gpu_collect(qwen *m, const qmat *mt, uint32_t rows, uint32_t T, float *Y, uint32_t ldy)
+{
+    const uint64_t t0 = v3d_now_ns();
+    v3d_wait_spin(&m->dev, 5000000000ll);
+    const uint64_t t1 = v3d_now_ns();
+    m->st.pf_wait_ns += (double)(t1 - t0);
+    const uint32_t R = mt->sh.rows, S = mt->sh.slices;
+    for (uint32_t t = 0; t < T; t++) {
+        const float *o = (const float *)((const uint8_t *)m->pobo.cpu + (size_t)t * m->pf_o_stride);
+        float *y = Y + (size_t)t * ldy;
+        if (S == 1) {
+            memcpy(y, o, rows * 4u);
+        } else {
+            for (uint32_t k = 0; k < S; k++)
+                memcpy(m->tmp + k * rows, o + (size_t)k * R, rows * 4u);
+            for (uint32_t r = 0; r < rows; r++) {
+                float acc = 0;
+                for (uint32_t k = 0; k < S; k++)
+                    acc += m->tmp[k * rows + r];
+                y[r] = acc;
+            }
+        }
+    }
+    m->st.pf_read_ns += (double)(v3d_now_ns() - t1);
+}
+
+static void gemm_t(qwen *m, const q40_rows *W, uint32_t R, uint32_t K, const q8blk *X, uint32_t T, float *Y,
+                   uint32_t ldy)
+{
+    const uint64_t t0 = v3d_now_ns();
+    gemm_q40_q8(W, R, K, X, T, Y, ldy);
+    m->st.pf_gemm_ns += (double)(v3d_now_ns() - t0);
+}
+
 static const float *prefill_chunk(qwen *m, const int *tok, uint32_t T, int want_logits)
 {
     const uint32_t D = m->d, F = m->ffn, hd = m->hd, kvd = m->n_kv * hd, Q = m->qkv_rows, pos0 = m->pos;
@@ -703,7 +777,7 @@ static const float *prefill_chunk(qwen *m, const int *tok, uint32_t T, int want_
             rmsnorm(PB.H + (size_t)t * D, PB.X + (size_t)t * D, L->attn_norm, D, m->eps);
         q8_quant_rows(PB.H, T, D, PB.XQ);
         q40_rows wqkv = {{L->wq, L->wk, L->wv}, {D, kvd, kvd}, 3};
-        gemm_q40_q8(&wqkv, Q, D, PB.XQ, T, PB.QKV, Q);
+        gemm_t(m, &wqkv, Q, D, PB.XQ, T, PB.QKV, Q);
         for (uint32_t t = 0; t < T; t++) {
             float *row = PB.QKV + (size_t)t * Q;
             for (uint32_t i = 0; i < Q; i++)
@@ -714,6 +788,7 @@ static const float *prefill_chunk(qwen *m, const int *tok, uint32_t T, int want_
                 rope_head(m, row + D + h * hd, pos0 + t);
             store_kv(m, l, pos0 + t, row + D, row + D + kvd);
         }
+        const uint64_t ta0 = v3d_now_ns();
         { /* causal attention: token t sees positions <= pos0 + t; (token, head) pairs in parallel */
             const uint32_t group = m->n_head / m->n_kv;
             const float scale = 1.0f / sqrtf((float)hd);
@@ -726,22 +801,40 @@ static const float *prefill_chunk(qwen *m, const int *tok, uint32_t T, int want_
                           scores, PB.ATT + (size_t)t * D + h * hd);
             }
         }
+        m->st.pf_attn_ns += (double)(v3d_now_ns() - ta0);
         q8_quant_rows(PB.ATT, T, D, PB.XQ);
         q40_rows wo = {{L->wo}, {D}, 1};
-        gemm_q40_q8(&wo, D, D, PB.XQ, T, PB.H, D);
+        gemm_t(m, &wo, D, D, PB.XQ, T, PB.H, D);
         for (size_t i = 0; i < (size_t)T * D; i++)
             PB.X[i] += PB.H[i];
         for (uint32_t t = 0; t < T; t++)
             rmsnorm(PB.H + (size_t)t * D, PB.X + (size_t)t * D, L->ffn_norm, D, m->eps);
         q8_quant_rows(PB.H, T, D, PB.XQ);
-        q40_rows wgu = {{L->wg, L->wu}, {F, F}, 2};
-        gemm_q40_q8(&wgu, 2 * F, D, PB.XQ, T, PB.GU, 2 * F);
+        { /* gate|up: GPU rows [0, g) for every token while the CPU does [g, 2F) */
+            const uint32_t gi = m->split.gu_items, g = gi / L->gu.sh.slices * 16u * L->gu.sh.rpl;
+            if (gi)
+                split_gpu_submit(m, &L->gu, gi, PB.H, T);
+            const size_t rb = (size_t)(D / 32) * 18;
+            q40_rows wgu = g < F ? (q40_rows){{L->wg + g * rb, L->wu}, {F - g, F}, 2}
+                                 : (q40_rows){{L->wu + (g - F) * rb}, {2 * F - g}, 1};
+            gemm_t(m, &wgu, 2 * F - g, D, PB.XQ, T, PB.GU + g, 2 * F);
+            if (gi)
+                split_gpu_collect(m, &L->gu, g, T, PB.GU, 2 * F);
+        }
 #pragma omp parallel for schedule(static)
         for (uint32_t t = 0; t < T; t++)
             swiglu(PB.A + (size_t)t * F, PB.GU + (size_t)t * 2 * F, PB.GU + (size_t)t * 2 * F + F, F);
         q8_quant_rows(PB.A, T, F, PB.XQ);
-        q40_rows wd = {{L->wd}, {D}, 1};
-        gemm_q40_q8(&wd, D, F, PB.XQ, T, PB.H, D);
+        {
+            const uint32_t di = m->split.down_items, g = di / L->down.sh.slices * 16u * L->down.sh.rpl;
+            if (di)
+                split_gpu_submit(m, &L->down, di, PB.A, T);
+            const size_t rb = (size_t)(F / 32) * 18;
+            q40_rows wd = {{L->wd + g * rb}, {D - g}, 1};
+            gemm_t(m, &wd, D - g, F, PB.XQ, T, PB.H + g, D);
+            if (di)
+                split_gpu_collect(m, &L->down, g, T, PB.H, D);
+        }
         for (size_t i = 0; i < (size_t)T * D; i++)
             PB.X[i] += PB.H[i];
     }
