@@ -39,6 +39,40 @@ static int tok_encode(tokenizer *t, const char *text, int *out, int max)
     return llama_tokenize(t->vocab, text, (int32_t)strlen(text), out, max, false, true);
 }
 
+/* printable piece of token id (newlines shown as \n) */
+static const char *tok_show(tokenizer *t, int id, char *buf, int cap)
+{
+    char raw[128];
+    int n = llama_token_to_piece(t->vocab, id, raw, sizeof raw, 0, true), o = 0;
+    for (int i = 0; i < n && o < cap - 3; i++) {
+        if (raw[i] == '\n') {
+            buf[o++] = '\\';
+            buf[o++] = 'n';
+        } else
+            buf[o++] = raw[i];
+    }
+    buf[o] = 0;
+    return buf;
+}
+
+/* logit of token v through the exact Q8_0 output head (tied embedding) from the final hidden m->h */
+static float exact_logit(const qwen *m, int v)
+{
+    if (m->embd_type != GGUF_T_Q8_0)
+        return NAN;
+    const uint8_t *rw = m->embd + (size_t)v * (m->d / 32) * 34;
+    float s = 0;
+    for (uint32_t g = 0; g < m->d / 32; g++) {
+        uint16_t hh;
+        memcpy(&hh, rw + g * 34, 2);
+        float d = q4_f16_to_f32(hh), b = 0;
+        for (int j = 0; j < 32; j++)
+            b += (float)(int8_t)rw[g * 34 + 2 + j] * m->h[g * 32 + j];
+        s += d * b;
+    }
+    return s;
+}
+
 static void tok_print(tokenizer *t, int id)
 {
     char buf[256];
@@ -143,16 +177,25 @@ static int cb_piece(void *t, int id, char *buf, int cap)
 }
 static int cb_eog(void *t, int id) { return llama_vocab_is_eog(((tokenizer *)t)->vocab, id); }
 
+static void silent_log(enum ggml_log_level level, const char *text, void *ud)
+{
+    (void)level;
+    (void)text;
+    (void)ud;
+}
+
 static void usage(void)
 {
     fprintf(stderr, "usage: pigpt -m model.gguf -p prompt [-n tokens] [--chat] [--ctx n] [--check n] [-q]\n"
+                    "       pigpt -m model.gguf -p prompt --force continuation   (teacher-forced top-1 agreement)\n"
                     "       pigpt -m model.gguf --serve [--port 8189] [--host 127.0.0.1] [--ctx n]\n");
 }
 
 int main(int argc, char **argv)
 {
-    const char *model_path = NULL, *prompt = NULL;
+    const char *model_path = NULL, *prompt = NULL, *force = NULL;
     int n_gen = 64, chat = 0, check = 0, quiet = 0, full_vocab = 0, gpu_prefill = 0, serve = 0, port = 8189;
+    int force_ref = 0, top = 0;
     const char *host = "127.0.0.1";
     /* OpenMP workers sleep between parallel regions: spinning ones slowed the GPU decode by ~5%
      * (measured) and would steal cores from speech recognition / TTS during a call */
@@ -170,6 +213,12 @@ int main(int argc, char **argv)
             ctx = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--check") && i + 1 < argc)
             check = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--force") && i + 1 < argc)
+            force = argv[++i];
+        else if (!strcmp(argv[i], "--ref"))
+            force_ref = 1;
+        else if (!strcmp(argv[i], "--top") && i + 1 < argc)
+            top = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--chat"))
             chat = 1;
         else if (!strcmp(argv[i], "--full-vocab"))
@@ -191,6 +240,8 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    if (quiet)
+        llama_log_set(silent_log, NULL); /* the tokenizer load logs every GGUF key */
     if (model_path && report) {
         tokenizer tr;
         if (tok_open(&tr, model_path))
@@ -217,7 +268,7 @@ int main(int argc, char **argv)
         usage();
         return 2;
     }
-    if (check)
+    if (check || force_ref || top)
         full_vocab = 1; /* compare against the reference over the whole vocabulary */
     tokenizer tk;
     if (tok_open(&tk, model_path)) {
@@ -248,6 +299,95 @@ int main(int argc, char **argv)
     if (!quiet)
         fprintf(stderr, "loaded %u layers, d=%u, vocab=%u (GPU lm_head %u rows) in %.0f ms; prompt %d tokens\n",
                 m.n_layer, m.d, m.vocab, m.lm_n, t1 - t0, n_prompt);
+
+    if (top > 0) { /* next-token distribution after the prompt: exact Q8_0 head over the whole vocabulary,
+                    * from the engine (CPU prefill) or, with --ref, the float reference */
+        static float lx[200000];
+        if (force_ref) {
+            qwen_ref *ref = qwen_ref_new(&m);
+            const float *lr = NULL;
+            for (int i = 0; i < n_prompt; i++)
+                lr = qwen_ref_step(ref, &m, toks[i]);
+            memcpy(lx, lr, m.vocab * sizeof(float));
+            qwen_ref_free(ref);
+        } else {
+            qwen_prefill(&m, toks, (uint32_t)n_prompt);
+            for (uint32_t v = 0; v < m.vocab; v++)
+                lx[v] = exact_logit(&m, (int)v);
+        }
+        float mx = -INFINITY;
+        for (uint32_t v = 0; v < m.vocab; v++)
+            mx = fmaxf(mx, lx[v]);
+        double z = 0;
+        for (uint32_t v = 0; v < m.vocab; v++)
+            z += exp((double)lx[v] - mx);
+        for (int k = 0; k < top; k++) {
+            int best = 0;
+            for (uint32_t v = 1; v < m.vocab; v++)
+                if (lx[v] > lx[best])
+                    best = (int)v;
+            char b[96];
+            printf("top %2d: %6d %-14s p %.4f  logit %.3f\n", k + 1, best, tok_show(&tk, best, b, sizeof b),
+                   exp((double)lx[best] - mx) / z, lx[best]);
+            lx[best] = -INFINITY;
+        }
+        qwen_free(&m);
+        return 0;
+    }
+
+    if (force) { /* teacher-forced: does the engine's greedy pick match each token of a given continuation
+                  * (e.g. llama.cpp's greedy answer)? Prompt through the CPU prefill, then GPU decode steps,
+                  * as the server runs them. */
+        static int ft[4096];
+        int nf = tok_encode(&tk, force, ft, 4096), same = 0;
+        if (nf <= 0) {
+            fprintf(stderr, "tokenize failed\n");
+            return 1;
+        }
+        if (force_ref) { /* the float CPU reference instead (Q4_0 weights, float activations) */
+            qwen_ref *ref = qwen_ref_new(&m);
+            const float *lr = NULL;
+            for (int i = 0; i < n_prompt; i++)
+                lr = qwen_ref_step(ref, &m, toks[i]);
+            for (int i = 0; i < nf; i++) {
+                const int pick = qwen_argmax(lr, m.vocab);
+                same += pick == ft[i];
+                if (pick != ft[i]) {
+                    char a[96], b[96];
+                    printf("  pos %2d: want %6d '%s' got %6d '%s'  ref logits %.3f vs %.3f\n", i, ft[i],
+                           tok_show(&tk, ft[i], a, sizeof a), pick, tok_show(&tk, pick, b, sizeof b), lr[ft[i]], lr[pick]);
+                }
+                if (i + 1 < nf)
+                    lr = qwen_ref_step(ref, &m, ft[i]);
+            }
+            printf("forced agreement %d/%d\n", same, nf);
+            qwen_ref_free(ref);
+            qwen_free(&m);
+            return 0;
+        }
+        const float *lf = NULL;
+        if (gpu_prefill) /* the prompt through GPU decode steps instead (isolates the CPU prefill path) */
+            for (int i = 0; i < n_prompt; i++)
+                lf = qwen_step(&m, toks[i], i == n_prompt - 1);
+        else
+            lf = qwen_prefill(&m, toks, (uint32_t)n_prompt);
+        for (int i = 0; i < nf && lf; i++) {
+            int pick = qwen_pick(&m, lf, 16);
+            if (pick == ft[i]) {
+                same++;
+            } else {
+                char a[96], b[96];
+                printf("  pos %2d: want %6d '%s' got %6d '%s'  exact logits %.3f vs %.3f\n", i, ft[i],
+                       tok_show(&tk, ft[i], a, sizeof a), pick, tok_show(&tk, pick, b, sizeof b), exact_logit(&m, ft[i]),
+                       exact_logit(&m, pick));
+            }
+            if (i + 1 < nf)
+                lf = qwen_step(&m, ft[i], 1);
+        }
+        printf("forced agreement %d/%d\n", same, nf);
+        qwen_free(&m);
+        return 0;
+    }
 
     if (check) { /* GPU path vs float reference, token by token over the prompt */
         qwen_ref *ref = qwen_ref_new(&m);
