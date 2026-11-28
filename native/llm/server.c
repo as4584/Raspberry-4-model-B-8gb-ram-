@@ -250,10 +250,13 @@ int pigpt_serve(srv_ctx *c, const char *host, int port)
         while (keep < c->n_cached && keep < (uint32_t)nt - 1 && c->cached[keep] == toks[keep])
             keep++;
         c->m->pos = keep;
+        memset(&c->m->st, 0, sizeof c->m->st);
         const float *lg = qwen_prefill(c->m, toks + keep, (uint32_t)nt - keep);
         memcpy(c->cached, toks, (size_t)nt * sizeof *toks);
         c->n_cached = (uint32_t)nt;
         uint64_t t1 = v3d_now_ns();
+        qwen_stats pre = c->m->st;
+        memset(&c->m->st, 0, sizeof c->m->st);
         if (stream) {
             const char *h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
                             "Connection: close\r\n\r\n";
@@ -319,7 +322,12 @@ int pigpt_serve(srv_ctx *c, const char *host, int port)
             reply(fd, 200, "application/json", resp);
         free(resp);
         close(fd);
-        fprintf(stderr, "request: %d prompt tokens (%u cached, %d new) %.0f ms, %d generated %.0f ms\n", nt, keep,
-                nt - (int)keep, pms, produced, gms);
+        const qwen_stats *ds = &c->m->st;
+        double dn = ds->tokens ? (double)ds->tokens : 1.0;
+        fprintf(stderr,
+                "request: %d prompt tokens (%u cached, %d new) %.0f ms [lm_head gpu %.1f ms], %d generated %.0f ms; "
+                "per decode token at pos %u: gpu %.1f, x-quant %.2f, readback %.2f, attn %.2f ms\n",
+                nt, keep, nt - (int)keep, pms, pre.gpu_ns / 1e6, produced, gms, c->m->pos, ds->gpu_ns / 1e6 / dn,
+                ds->quant_ns / 1e6 / dn, ds->read_ns / 1e6 / dn, ds->attn_ns / 1e6 / dn);
     }
 }

@@ -343,6 +343,11 @@ int main(int argc, char **argv)
                     steps * 1000.0 / (td1 - td0), (td1 - td0) / steps);
         const qwen_stats *s = &m.st;
         if (s->tokens)
+            fprintf(stderr, "gpu per token: qkv %.2f  o %.2f  gate_up %.2f  down %.2f  lm_head %.2f ms\n",
+                    s->slot_gpu_ns[0] / 1e6 / s->tokens, s->slot_gpu_ns[1] / 1e6 / s->tokens,
+                    s->slot_gpu_ns[2] / 1e6 / s->tokens, s->slot_gpu_ns[3] / 1e6 / s->tokens,
+                    s->slot_gpu_ns[4] / 1e6 / s->tokens);
+        if (s->tokens)
             fprintf(stderr,
                     "per decode token: gpu %.1f ms, x-quant %.2f ms, readback %.2f ms, attention+rope %.2f ms, %llu "
                     "dispatches\n",

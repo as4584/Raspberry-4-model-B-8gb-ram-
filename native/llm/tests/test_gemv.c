@@ -157,11 +157,12 @@ int main(int argc, char **argv)
         return 1;
     }
     int bad = 0;
-    for (uint32_t rpl = 2; rpl <= 4; rpl += 2) {
+    for (uint32_t rpl = 2; rpl <= 8; rpl *= 2) {
         bad += check_shape(&d, 16 * rpl, 128, 1, rpl);
         bad += check_shape(&d, 32 * rpl, 256, 1, rpl);
         bad += check_shape(&d, 48 * rpl, 512, 2, rpl);
         bad += check_shape(&d, 256, 1024, 4, rpl);
+        bad += check_shape(&d, 9728, 896, 1, rpl);
         bad += check_shape(&d, 1152, 896, 1, rpl);
         bad += check_shape(&d, 896, 4864, 2, rpl);
     }
@@ -179,7 +180,7 @@ int main(int argc, char **argv)
         return bad != 0;
     }
     if (argc < 2) {
-        for (uint32_t rpl = 2; rpl <= 4; rpl += 2) {
+        for (uint32_t rpl = 4; rpl <= 8; rpl *= 2) {
             bench_shape(&d, "qkv", 1152, 896, 1, rpl);
             bench_shape(&d, "o", 896, 896, 1, rpl);
             bench_shape(&d, "gate_up", 9728, 896, 1, rpl);

@@ -84,7 +84,8 @@ def main():
         cmd = [PIGPT, "-m", model, "--serve", "--port", str(PORT), "--ctx", "2048"]
     else:
         cmd = [LLAMA, "-m", model, "-t", "4", "-c", "2048", "--port", str(PORT), "--host", "127.0.0.1"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    log = open(os.environ.get("BENCH_LOG", os.devnull), "w")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log)
     try:
         wait_up(proc)
         ask("Hi", 4)  # warm: system prompt into the cache

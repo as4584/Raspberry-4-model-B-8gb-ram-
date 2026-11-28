@@ -490,8 +490,13 @@ GEMVX4_PATTERN: list = []
 
 
 @qpu
-def k_gemv_q4x4(asm, rewind: bool = False) -> None:
-    """rewind: timing experiment only (wrong results) - every block re-reads block 0's stream."""
+def k_gemv_q4x4(asm, rewind: bool = False, groups: int = 1) -> None:
+    """rewind: timing experiment only (wrong results) - every block re-reads block 0's stream.
+    groups=2 (layout rpl 8): each item is two 64-row groups; every block is run for group 0, the
+    uniform stream is rewound, and the same x block (now in the uniform cache) feeds group 1.
+    Uniform-cache misses on the x stream were the main stall (a cache-resident stream ran at
+    6.8 vs 4.8 GB/s), and this halves them at no instruction cost."""
+    assert groups in (1, 2)
     (rNI, rWB, rSB, rXS, rOB, rIWB, rISB, rXSB, rOSB, rNB, rSSH) = rf[10:21]
     rM, rFFFF, r8000, rSW, rSS, rL16, rL8, rL4 = rf[21:29]
     rItem, rAw, rAs, rG, rOut, rUS = rf[29:35]
@@ -499,6 +504,8 @@ def k_gemv_q4x4(asm, rewind: bool = False) -> None:
     rT, rAQ, rSP, rSQ, rDX, rC = rf[39:45]
     rDummy, rBatch, rSmask, rRG, rSL, rC64 = rf[45:51]
     rPw, rPs, rK1024, rL64, rPFW, rPFS = rf[51:57]
+    rAccG = [rAcc, rf[58:62]]
+    rBlk, rPB = rf[62], rf[63]   # uniform address of the current block's x pattern; its size
     pattern = []
     prologue = []
     record = [False]
@@ -510,8 +517,8 @@ def k_gemv_q4x4(asm, rewind: bool = False) -> None:
     def rec_pro(kind):
         prologue.append(kind)
 
-    for reg in (rNI, rWB, rSB, rXS, rOB, rIWB, rISB, rXSB, rOSB, rNB, rSSH, rPFW, rPFS):
-        nop(sig=ldunifrf(reg))
+    for reg in (rNI, rWB, rSB, rXS, rOB, rIWB, rISB, rXSB, rOSB, rNB, rSSH, rPFW, rPFS, rPB, rf57):
+        nop(sig=ldunifrf(reg))  # rf57: bytes before block 0's pattern in a slice stream
     batch_index(rBatch)
     mov(r1, 15)
     shl(r2, r1, sh(16))
@@ -599,11 +606,18 @@ def k_gemv_q4x4(asm, rewind: bool = False) -> None:
             add(rAs, rAs, rSS, sig=pop2).add(r4, r4, r3)
             mov(tmuau, rAs).smul24(r3, rT, r5)
 
-    def boundary():
+    def boundary(g=0):
         """after period 7: C', dx, both pairs' block results, then the next block's first words.
-        Closes the block loop: the branch's 3 delay slots are the last 3 instructions."""
+        The last group closes the block loop; with 2 groups, group 0 instead rewinds the uniform
+        stream to this block's x pattern for group 1.  Either branch's 3 delay slots are the last
+        3 instructions here (no uniform reads in them)."""
+        acc = rAccG[g]
+        last = g == groups - 1
         rec("c")
-        nop(sig=ldunifrf(rC))
+        if groups == 2 and last:
+            add(rBlk, rBlk, rPB, sig=ldunifrf(rC))  # next block's pattern
+        else:
+            nop(sig=ldunifrf(rC))
         rec("dx")
         # P: H = r4 (complete); Q: H = rAQ + r3 (Q3 product still pending)
         sub(r0, r4, rC, sig=ldunifrf(rDX)).add(r1, rAQ, r3)
@@ -611,20 +625,25 @@ def k_gemv_q4x4(asm, rewind: bool = False) -> None:
         asr(r0, r0, sh(16)).sub(r2, r2, r8000)
         band(r3, r1, rFFFF)
         asr(r1, r1, sh(16)).sub(r3, r3, r8000)
-        itof(r2, r2).sub(rG, rG, 1, cond="pushz")  # block counter on the free mul slot
+        if last:
+            itof(r2, r2).sub(rG, rG, 1, cond="pushz")  # block counter on the free mul slot
+        else:
+            itof(r2, r2)
         itof(r0, r0).fmul(r2, r2, rDX)
         itof(r3, r3).fmul(r0, r0, rDX)
         itof(r1, r1).fmul(r3, r3, rDX)
         nop().fmul(r1, r1, rDX)
         nop().fmul(r2, r2, rSP.unpack("l"))
-        fadd(rAcc[0], rAcc[0], r2).fmul(r0, r0, rSP.unpack("h"))
-        fadd(rAcc[1], rAcc[1], r0).fmul(r3, r3, rSQ.unpack("l"))
-        if rewind:
+        fadd(acc[0], acc[0], r2).fmul(r0, r0, rSP.unpack("h"))
+        fadd(acc[1], acc[1], r0).fmul(r3, r3, rSQ.unpack("l"))
+        if not last:
+            b(R.group1, cond="always").unif_addr(rBlk)
+        elif rewind:
             b(R.block_top, cond="na0").unif_addr(rf57)
         else:
             b(R.block_top, cond="na0")
-        fadd(rAcc[2], rAcc[2], r3).fmul(r1, r1, rSQ.unpack("h"))
-        fadd(rAcc[3], rAcc[3], r1, sig=ldtmu(r0))
+        fadd(acc[2], acc[2], r3).fmul(r1, r1, rSQ.unpack("h"))
+        fadd(acc[3], acc[3], r1, sig=ldtmu(r0))
         nop(sig=ldtmu(r1))
 
     # per block, lookups in issue order: L3 @p0, L4 @p2, LS @p4, L1' @p5, L2' @p7;
@@ -641,7 +660,7 @@ def k_gemv_q4x4(asm, rewind: bool = False) -> None:
     nop()
     nop()
     nop()
-    shr(rRG, rItem, rSSH)  # 64-row group
+    shr(rRG, rItem, rSSH)  # 64-row group (128 with groups=2)
     band(rSL, rItem, rSmask)  # K slice
     umul24(r3, rItem, rIWB)
     add(r3, r3, rWB)
@@ -664,12 +683,14 @@ def k_gemv_q4x4(asm, rewind: bool = False) -> None:
     sub(rAs, r3, rSS)  # every LS issue bumps the address first
     umul24(r3, rSL, rOSB)
     add(r3, r3, rOB)
-    shl(r1, rRG, 8)  # rg * 64 rows * 4 B
+    shl(r1, rRG, 8 if groups == 1 else 9)  # rg * (64 or 128) rows * 4 B
     add(r3, r3, r1)
     add(rOut, r3, rL4)
-    for acc in rAcc:
-        mov(acc, 0)
+    for g in range(groups):
+        for acc in rAccG[g]:
+            mov(acc, 0)
     mov(rG, rNB)
+    add(rBlk, rUS, rf57)
     # prologue: L1(0), L2(0) (each tmuau takes its config from the stream), then pop P0 Q0
     mov(tmuau, rAw)
     add(rAw, rAw, rSW)
@@ -682,26 +703,24 @@ def k_gemv_q4x4(asm, rewind: bool = False) -> None:
         add(rf57, rUS, r2)  # stream start + the 2 prologue configs (prefetch off)
 
     L.block_top
-    record[0] = True
-    for m in range(8):
-        period(m, first=(m == 0), last=(m == 7), issue=SCHED.get(m), a15=A15.get(m))
-    boundary()
+    for g in range(groups):
+        if g == 1:
+            L.group1
+        record[0] = g == 0
+        for m in range(8):
+            period(m, first=(m == 0), last=(m == 7), issue=SCHED.get(m), a15=A15.get(m))
+        boundary(g)
     record[0] = False
 
     # drain the read-ahead: L1(N) rest (2) + L2(N) (4)
     for _ in range(6):
         nop(sig=ldtmu(rDummy))
-    mov(tmud, rAcc[0])
-    mov(tmua, rOut)
-    add(r1, rOut, rC64)
-    mov(tmud, rAcc[1])
-    mov(tmua, r1)
-    add(r1, r1, rC64)
-    mov(tmud, rAcc[2])
-    mov(tmua, r1)
-    add(r1, r1, rC64)
-    mov(tmud, rAcc[3])
-    mov(tmua, r1)
+    mov(r1, rOut)
+    for g in range(groups):
+        for i in range(4):
+            mov(tmud, rAccG[g][i])
+            mov(tmua, r1)
+            add(r1, r1, rC64)
     add(rItem, rItem, 8)
     band(r1, rItem, rSmask)
     umul24(r1, r1, rXSB)
@@ -899,6 +918,7 @@ KERNELS = {
     "gemv_q4": k_gemv_q4,
     "gemv_q4_dbg": lambda asm: k_gemv_q4(asm, debug=True),
     "gemv_q4x4": k_gemv_q4x4,
+    "gemv_q4x4g2": lambda asm: k_gemv_q4x4(asm, groups=2),
     "gemv_q4x4_rw": lambda asm: k_gemv_q4x4(asm, rewind=True),
     "gemv_q4_u2": lambda asm: k_gemv_q4(asm, upw=2),
     "gemv_q4_u1": lambda asm: k_gemv_q4(asm, upw=1),

@@ -34,6 +34,7 @@ enum { SLOT_QKV, SLOT_O, SLOT_GU, SLOT_DOWN, SLOT_LM, SLOT_N };
 
 typedef struct {
     double gpu_ns, cpu_ns, quant_ns, read_ns, attn_ns; /* per-phase totals since reset */
+    double slot_gpu_ns[5];                             /* GPU time per matrix kind (SLOT_*) */
     uint64_t tokens, dispatches;
 } qwen_stats;
 
@@ -52,6 +53,7 @@ typedef struct {
     const uint8_t *embd; /* token_embd rows (Q8_0 or Q4_0) */
     uint32_t embd_type;
     uint16_t *kc, *vc; /* fp16 [layer][ctx][n_kv*hd] */
+    uint32_t attn_par_min; /* decode attention uses all cores above this many positions */
     uint32_t pos;
     float *rope_cos, *rope_sin; /* [ctx][hd/2] */
     float *x, *h, *qkv, *att, *gu, *act, *logits, *tmp;

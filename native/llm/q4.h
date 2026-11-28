@@ -12,7 +12,7 @@
 
 typedef struct {
     uint32_t rows, cols, slices;  /* R, K, S */
-    uint32_t rpl;                 /* rows per lane: 2 or 4 (selects the kernel) */
+    uint32_t rpl;                 /* rows per lane: 2, 4 or 8 (selects the kernel) */
     uint32_t items;               /* (R/(16*rpl)) * S */
     uint32_t blocks_per_slice;    /* K/32/S */
     uint32_t item_w_bytes, item_s_bytes;
@@ -40,7 +40,7 @@ void q4_ref(const q4_shape *sh, const uint8_t *u, const float *d, const int8_t *
 
 /* Dispatch header (Q4_UNIF_WORDS words); the kernel then jumps to the x stream at xs_gpu. */
 void q4_uniforms(const q4_shape *sh, uint32_t *u, uint32_t w_gpu, uint32_t s_gpu, uint32_t xs_gpu, uint32_t out_gpu);
-#define Q4_UNIF_WORDS 13u
+#define Q4_UNIF_WORDS 15u
 
 /* The QPU program for this shape's layout. */
 const uint64_t *q4_kernel(const q4_shape *sh, uint32_t *bytes);

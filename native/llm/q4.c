@@ -3,6 +3,7 @@
 
 #include "kernels/kernels_gen.h"
 
+#include <arm_neon.h>
 #include <math.h>
 #include <string.h>
 
@@ -12,7 +13,7 @@ int q4_shape_init(q4_shape *sh, uint32_t rows, uint32_t cols, uint32_t slices, u
     const uint32_t group_rows = 16u * rpl;
     /* rpl 2 loops over 4-block groups; rpl 4 over single blocks */
     const uint32_t slice_quantum = rpl == 2 ? 128u : 32u;
-    if ((rpl != 2 && rpl != 4) || !rows || rows % group_rows || !cols ||
+    if ((rpl != 2 && rpl != 4 && rpl != 8) || !rows || rows % group_rows || !cols ||
         (slices != 1 && slices != 2 && slices != 4 && slices != 8) || cols % (slice_quantum * slices))
         return -1;
     sh->rows = rows;
@@ -116,16 +117,21 @@ void q4_pack(const q4_shape *sh, const uint8_t *u, const float *d, void *wv, voi
                         wi[bb * 128 + (k / 4) * 64 + l * 4 + (k % 4)] = swar_word(u, K, ra, rb, g * 32 + 4 * k);
                     si[bb * 16 + l] = scale_pair(d, kb, ra, rb, g);
                 } else {
-                    /* block: four 256 B lookups L1..L4, lane's 16 B = P_2k Q_2k P_2k+1 Q_2k+1;
-                     * scales 128 B, lane's 8 B = sP sQ */
-                    uint32_t rc = ra + 32, rd = ra + 48;
-                    for (uint32_t m = 0; m < 8; m++) {
-                        uint32_t base = bb * 256 + (m / 2) * 64 + l * 4 + (m % 2) * 2;
-                        wi[base] = swar_word(u, K, ra, rb, g * 32 + 4 * m);
-                        wi[base + 1] = swar_word(u, K, rc, rd, g * 32 + 4 * m);
+                    /* per 64-row group and block: four 256 B lookups L1..L4, lane's 16 B =
+                     * P_2k Q_2k P_2k+1 Q_2k+1; scales 128 B, lane's 8 B = sP sQ. rpl 8: the two
+                     * groups of an item alternate per block (b0g0 b0g1 b1g0 ...) */
+                    const uint32_t ng = sh->rpl / 4;
+                    for (uint32_t gg = 0; gg < ng; gg++) {
+                        uint32_t a0 = rg * gr + gg * 64 + l, b0 = a0 + 16, c0 = a0 + 32, d0 = a0 + 48;
+                        uint32_t blk = bb * ng + gg;
+                        for (uint32_t m = 0; m < 8; m++) {
+                            uint32_t base = blk * 256 + (m / 2) * 64 + l * 4 + (m % 2) * 2;
+                            wi[base] = swar_word(u, K, a0, b0, g * 32 + 4 * m);
+                            wi[base + 1] = swar_word(u, K, c0, d0, g * 32 + 4 * m);
+                        }
+                        si[blk * 32 + l * 2] = scale_pair(d, kb, a0, b0, g);
+                        si[blk * 32 + l * 2 + 1] = scale_pair(d, kb, c0, d0, g);
                     }
-                    si[bb * 32 + l * 2] = scale_pair(d, kb, ra, rb, g);
-                    si[bb * 32 + l * 2 + 1] = scale_pair(d, kb, rc, rd, g);
                 }
             }
         }
@@ -143,8 +149,56 @@ static uint32_t slice_words(const q4_shape *sh)
 
 uint32_t q4_stream_words(const q4_shape *sh) { return sh->slices * slice_words(sh); }
 
+/* Fast path for the 4/8-rows-per-lane kernels (the engine's hot path, ~100 calls per token):
+ * NEON quantization, one block assembled in cached memory, then one sequential copy into the
+ * write-combined stream. Same rounding as the reference path (round half to even). */
+static void quant_x_x4(const q4_shape *sh, const float *x, uint32_t *stream)
+{
+    const uint32_t nbs = sh->blocks_per_slice, per_slice = slice_words(sh);
+    const int32x4_t lim = vdupq_n_s32(127), nlim = vdupq_n_s32(-127);
+    uint32_t blk[34], out[GEMVX4_PATTERN_LEN + 4];
+    for (uint32_t sl = 0; sl < sh->slices; sl++) {
+        uint32_t *o = stream + sl * per_slice;
+        uint32_t pro[2 * GEMVX4_PF + 2];
+        for (uint32_t i = 0; i < 2u * GEMVX4_PF; i++)
+            pro[i] = GEMVX4_CFG_PF;
+        pro[2 * GEMVX4_PF] = pro[2 * GEMVX4_PF + 1] = GEMVX4_CFG_V4;
+        memcpy(o, pro, sizeof pro);
+        o += 2 * GEMVX4_PF + 2;
+        for (uint32_t bb = 0; bb < nbs; bb++) {
+            const float *v = x + (size_t)(sl * nbs + bb) * 32;
+            float32x4_t a[8];
+            float32x4_t m = vdupq_n_f32(0);
+            for (int i = 0; i < 8; i++) {
+                a[i] = vld1q_f32(v + 4 * i);
+                m = vmaxq_f32(m, vabsq_f32(a[i]));
+            }
+            float amax = vmaxvq_f32(m), dx = amax / 127.0f, inv = dx > 0 ? 1.0f / dx : 0.0f;
+            int32x4_t sum = vdupq_n_s32(0);
+            for (int i = 0; i < 8; i++) {
+                int32x4_t q = vcvtnq_s32_f32(vmulq_n_f32(a[i], inv));
+                q = vmaxq_s32(vminq_s32(q, lim), nlim);
+                sum = vaddq_s32(sum, q);
+                vst1q_u32(blk + 4 * i, vreinterpretq_u32_s32(q));
+            }
+            memcpy(&blk[32], &dx, 4);
+            blk[33] = (uint32_t)(8 * vaddvq_s32(sum)) * 65537u - 32768u;
+            for (uint32_t i = 0; i < GEMVX4_PATTERN_LEN; i++) {
+                uint32_t e = GEMVX4_PATTERN[i];
+                out[i] = e == 1000 ? GEMVX4_CFG_V4 : e == 1001 ? GEMVX4_CFG_V2 : e == 1002 ? GEMVX4_CFG_PF : blk[e];
+            }
+            memcpy(o, out, GEMVX4_PATTERN_LEN * 4u);
+            o += GEMVX4_PATTERN_LEN;
+        }
+    }
+}
+
 void q4_quant_x(const q4_shape *sh, const float *x, uint32_t *stream, int8_t *xq, float *dxo)
 {
+    if (sh->rpl != 2 && !xq && !dxo) {
+        quant_x_x4(sh, x, stream);
+        return;
+    }
     const uint32_t nbs = sh->blocks_per_slice, per_slice = slice_words(sh);
     const uint32_t cfg2[3] = {GEMV_CFG_L0, GEMV_CFG_L1, GEMV_CFG_L2};
     uint32_t blk[34 * 4]; /* one 4-block group: x0..x31, dx, C' per block */
@@ -234,8 +288,10 @@ void q4_uniforms(const q4_shape *sh, uint32_t *u, uint32_t w_gpu, uint32_t s_gpu
     u[8] = sh->rows * 4u;
     u[9] = sh->rpl == 2 ? sh->blocks_per_slice / 4u : sh->blocks_per_slice; /* groups / blocks */
     u[10] = sshift;
-    u[11] = GEMVX4_PF * 1024u; /* rpl 4 only: prefetch distance in weight / scale bytes */
+    u[11] = GEMVX4_PF * 1024u; /* rpl 4/8 only: prefetch distance in weight / scale bytes */
     u[12] = GEMVX4_PF * 128u;
+    u[13] = GEMVX4_PATTERN_LEN * 4u;          /* bytes of one block's x pattern */
+    u[14] = (2u * GEMVX4_PF + 2u) * 4u;       /* bytes before block 0's pattern in a slice */
 }
 
 const uint64_t *q4_kernel(const q4_shape *sh, uint32_t *bytes)
@@ -243,6 +299,10 @@ const uint64_t *q4_kernel(const q4_shape *sh, uint32_t *bytes)
     if (sh->rpl == 2) {
         *bytes = sizeof K_GEMV_Q4;
         return K_GEMV_Q4;
+    }
+    if (sh->rpl == 8) {
+        *bytes = sizeof K_GEMV_Q4X4G2;
+        return K_GEMV_Q4X4G2;
     }
     *bytes = sizeof K_GEMV_Q4X4;
     return K_GEMV_Q4X4;

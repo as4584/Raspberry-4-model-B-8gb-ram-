@@ -64,18 +64,19 @@ static const uint8_t *row_ptr(const rowsrc *rs, uint32_t r)
     return NULL;
 }
 
+/* rpl 4: one 64-row group per item; rpl 8: two, alternating per block (b0g0 b0g1 b1g0 ...) */
 static void pack_q40(const q4_shape *sh, const rowsrc *rs, uint32_t *w, uint32_t *s)
 {
-    const uint32_t nbs = sh->blocks_per_slice;
+    const uint32_t nbs = sh->blocks_per_slice, ng = sh->rpl / 4;
     for (uint32_t it = 0; it < sh->items; it++) {
         uint32_t rg = it / sh->slices, sl = it % sh->slices;
         uint32_t *wi = w + (size_t)it * (sh->item_w_bytes / 4), *si = s + (size_t)it * (sh->item_s_bytes / 4);
-        for (uint32_t bb = 0; bb < nbs; bb++) {
-            uint32_t g = sl * nbs + bb;
+        for (uint32_t bq = 0; bq < nbs * ng; bq++) {
+            uint32_t bb = bq / ng, gg = bq % ng, g = sl * nbs + bb;
             for (uint32_t l = 0; l < 16; l++) {
                 const uint8_t *b[4];
                 for (int k = 0; k < 4; k++)
-                    b[k] = row_ptr(rs, rg * 64 + l + 16u * (uint32_t)k) + (size_t)g * 18;
+                    b[k] = row_ptr(rs, rg * 64 * ng + gg * 64 + l + 16u * (uint32_t)k) + (size_t)g * 18;
                 for (uint32_t m = 0; m < 8; m++) {
                     uint32_t P = 0, Q = 0;
                     for (uint32_t n = 0; n < 4; n++) {
@@ -83,15 +84,15 @@ static void pack_q40(const q4_shape *sh, const rowsrc *rs, uint32_t *w, uint32_t
                         P |= q40_nib(b[0], j) << (4 * n) | q40_nib(b[1], j) << (16 + 4 * n);
                         Q |= q40_nib(b[2], j) << (4 * n) | q40_nib(b[3], j) << (16 + 4 * n);
                     }
-                    size_t base = (size_t)bb * 256 + (m / 2) * 64 + l * 4 + (m % 2) * 2;
+                    size_t base = (size_t)bq * 256 + (m / 2) * 64 + l * 4 + (m % 2) * 2;
                     wi[base] = P;
                     wi[base + 1] = Q;
                 }
                 uint16_t d[4];
                 for (int k = 0; k < 4; k++)
                     memcpy(&d[k], b[k], 2);
-                si[bb * 32 + l * 2] = (uint32_t)d[0] | (uint32_t)d[1] << 16;
-                si[bb * 32 + l * 2 + 1] = (uint32_t)d[2] | (uint32_t)d[3] << 16;
+                si[bq * 32 + l * 2] = (uint32_t)d[0] | (uint32_t)d[1] << 16;
+                si[bq * 32 + l * 2 + 1] = (uint32_t)d[2] | (uint32_t)d[3] << 16;
             }
         }
     }
@@ -114,10 +115,10 @@ static const gguf_tensor *need(const gguf_file *g, const char *name, uint32_t ty
     return t;
 }
 
-static int add_mat(qwen *m, qmat *mt, uint32_t rows, uint32_t cols, uint32_t slices, int slot, uint32_t *w_used,
-                   uint32_t *s_used, uint32_t *u_used)
+static int add_mat(qwen *m, qmat *mt, uint32_t rows, uint32_t cols, uint32_t slices, uint32_t rpl, int slot,
+                   uint32_t *w_used, uint32_t *s_used, uint32_t *u_used)
 {
-    if (q4_shape_init(&mt->sh, rows, cols, slices, 4))
+    if (q4_shape_init(&mt->sh, rows, cols, slices, rpl))
         return -1;
     mt->w_off = *w_used;
     mt->s_off = *s_used;
@@ -125,7 +126,7 @@ static int add_mat(qwen *m, qmat *mt, uint32_t rows, uint32_t cols, uint32_t sli
     mt->slot = slot;
     *w_used += (mt->sh.w_bytes + 255u) & ~255u;
     *s_used += (mt->sh.s_bytes + 255u) & ~255u;
-    *u_used += 64; /* 13-word header, 64 B aligned */
+    *u_used += 64; /* 15-word header, 64 B aligned */
     return 0;
 }
 
@@ -150,6 +151,9 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
         return err_out(err, errlen, "this build needs head_dim 64 and 16 <= ctx <= 8192", NULL);
     m->qkv_rows = m->d + 2 * m->n_kv * m->hd;
     m->ctx = ctx;
+    /* Decode attention stays on one core: waking OpenMP workers for it made the following o_proj
+     * GEMV ~70% slower on the GPU (measured: 6.0 vs 3.4 ms/token over 24 layers). */
+    m->attn_par_min = getenv("PIGPT_ATTN_PAR") ? (uint32_t)atoi(getenv("PIGPT_ATTN_PAR")) : 4096;
     const gguf_tensor *emb = gguf_find(g, "token_embd.weight");
     if (!emb || emb->dims[0] != m->d || (emb->type != GGUF_T_Q8_0 && emb->type != GGUF_T_Q4_0))
         return err_out(err, errlen, "token_embd.weight must be Q8_0 or Q4_0", NULL);
@@ -170,14 +174,16 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
     const uint32_t D = m->d, F = m->ffn;
     for (uint32_t l = 0; l < m->n_layer; l++) {
         qlayer *L = &m->L[l];
-        if (add_mat(m, &L->qkv, m->qkv_rows, D, 1, SLOT_QKV, &w_used, &s_used, &u_used) ||
-            add_mat(m, &L->o, D, D, 1, SLOT_O, &w_used, &s_used, &u_used) ||
-            add_mat(m, &L->gu, 2 * F, D, 1, SLOT_GU, &w_used, &s_used, &u_used) ||
-            add_mat(m, &L->down, D, F, 4, SLOT_DOWN, &w_used, &s_used, &u_used))
+        /* kernels per matrix (measured, tests/test_gemv): q|k|v keeps one 64-row group per item
+         * (9 two-group items would idle QPUs); the rest reuse each x block for two groups */
+        if (add_mat(m, &L->qkv, m->qkv_rows, D, 1, 4, SLOT_QKV, &w_used, &s_used, &u_used) ||
+            add_mat(m, &L->o, D, D, 1, 8, SLOT_O, &w_used, &s_used, &u_used) ||
+            add_mat(m, &L->gu, 2 * F, D, 1, 8, SLOT_GU, &w_used, &s_used, &u_used) ||
+            add_mat(m, &L->down, D, F, 2, 8, SLOT_DOWN, &w_used, &s_used, &u_used))
             return err_out(err, errlen, "matrix shape does not fit the GPU kernel", NULL);
     }
     m->lm_n = keep_ids && n_keep ? n_keep : m->vocab;
-    const uint32_t lm_rows = (m->lm_n + 63u) & ~63u;
+    const uint32_t lm_rows = (m->lm_n + 127u) & ~127u;
     m->lm_ids = malloc(lm_rows * sizeof *m->lm_ids);
     if (!m->lm_ids)
         return err_out(err, errlen, "out of memory", NULL);
@@ -186,13 +192,13 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
     for (uint32_t i = 0; i < m->lm_n; i++)
         if (m->lm_ids[i] < 0 || (uint32_t)m->lm_ids[i] >= m->vocab)
             return err_out(err, errlen, "keep_ids out of range", NULL);
-    if (add_mat(m, &m->lm, lm_rows, D, 1, SLOT_LM, &w_used, &s_used, &u_used))
+    if (add_mat(m, &m->lm, lm_rows, D, 1, 8, SLOT_LM, &w_used, &s_used, &u_used))
         return err_out(err, errlen, "vocab does not fit the GPU kernel", NULL);
 
     if (v3d_open(&m->dev))
         return err_out(err, errlen, "cannot open /dev/dri/renderD128 (v3d)", NULL);
-    uint32_t kb;
-    const uint64_t *k = q4_kernel(&m->lm.sh, &kb);
+    uint32_t kb4, kb8;
+    const uint64_t *k4 = q4_kernel(&m->L[0].qkv.sh, &kb4), *k8 = q4_kernel(&m->lm.sh, &kb8);
     /* per-slot x streams and outputs (largest user of each slot) */
     uint32_t xw[SLOT_N] = {0}, ow[SLOT_N] = {0};
     for (uint32_t l = 0; l <= m->n_layer; l++) {
@@ -221,7 +227,8 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
         v3d_bo_new(&m->dev, &m->sbo, s_used) || v3d_bo_new(&m->dev, &m->ubo, u_used + 4096) ||
         v3d_bo_new(&m->dev, &m->xbo, xo) || v3d_bo_new(&m->dev, &m->obo, oo))
         return err_out(err, errlen, "GPU memory allocation failed", NULL);
-    memcpy(m->code.cpu, k, kb);
+    memcpy(m->code.cpu, k4, kb4);
+    memcpy((uint8_t *)m->code.cpu + 32768, k8, kb8); /* rpl-8 kernel at +32 KiB */
 
     /* pack weights: build in normal memory, then one sequential copy into the WC mapping */
     char name[96];
@@ -500,7 +507,7 @@ static void attention(qwen *m, uint32_t l, const float *q, float *out)
     const uint32_t hd = m->hd, kvd = m->n_kv * hd, group = m->n_head / m->n_kv, n = m->pos + 1;
     const float scale = 1.0f / sqrtf((float)hd);
     const uint16_t *kb = m->kc + (size_t)l * m->ctx * kvd, *vb = m->vc + (size_t)l * m->ctx * kvd;
-#pragma omp parallel for schedule(static) if (n > 64)
+#pragma omp parallel for schedule(static) if (n > m->attn_par_min)
     for (uint32_t h = 0; h < m->n_head; h++) {
         float scores[8192];
         const uint32_t kvh = h / group;
@@ -586,7 +593,7 @@ static void gemv(qwen *m, const qmat *mt, const float *in, float *out)
     q4_quant_x(&mt->sh, in, xs, NULL, NULL);
     __asm__ volatile("dsb sy" ::: "memory");
     uint64_t t1 = v3d_now_ns();
-    v3d_dispatch(&m->dev, m->code.gpu, m->ubo.gpu + mt->unif_off, 8);
+    v3d_dispatch(&m->dev, m->code.gpu + (mt->sh.rpl == 8 ? 32768u : 0u), m->ubo.gpu + mt->unif_off, 8);
     v3d_wait_spin(&m->dev, 5000000000ll);
     uint64_t t2 = v3d_now_ns();
     const uint32_t R = mt->sh.rows, S = mt->sh.slices;
@@ -605,6 +612,7 @@ static void gemv(qwen *m, const qmat *mt, const float *in, float *out)
     uint64_t t3 = v3d_now_ns();
     m->st.quant_ns += (double)(t1 - t0);
     m->st.gpu_ns += (double)(t2 - t1);
+    m->st.slot_gpu_ns[mt->slot] += (double)(t2 - t1);
     m->st.read_ns += (double)(t3 - t2);
     m->st.dispatches++;
 }
