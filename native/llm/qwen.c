@@ -363,6 +363,18 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
                         m->sbo.gpu + ms[i]->s_off, m->xbo.gpu + m->x_off[ms[i]->slot],
                         m->obo.gpu + m->o_off[ms[i]->slot]);
     }
+    { /* Every x slot starts as a valid stream (zero input). A job can run on a slot before the CPU
+       * has written it (the prefill's GPU warm-up), and the stream carries the TMU config words:
+       * an all-zero slot hung the GPU (driver reset after ~1 s). */
+        const qmat *rep[SLOT_N] = {&m->L[0].qkv, &m->L[0].o, &m->L[0].gu, &m->L[0].down, &m->lm};
+        float *z = calloc(m->ffn > m->d ? m->ffn : m->d, sizeof(float));
+        if (!z)
+            return err_out(err, errlen, "out of memory", NULL);
+        for (int s = 0; s < SLOT_N; s++)
+            q4_quant_x(&rep[s]->sh, z, (uint32_t *)((uint8_t *)m->xbo.cpu + m->x_off[rep[s]->slot]), NULL, NULL);
+        free(z);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
     /* CPU state */
     const size_t kv = (size_t)m->n_layer * ctx * m->n_kv * m->hd;
     m->kc = calloc(kv, 2);
