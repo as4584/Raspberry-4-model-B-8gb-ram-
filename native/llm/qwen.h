@@ -61,8 +61,10 @@ typedef struct {
     const float *out_norm;
     const uint8_t *embd; /* token_embd rows (Q8_0 or Q4_0) */
     uint32_t embd_type;
-    uint16_t *kc, *vc; /* fp16 [layer][ctx][n_kv*hd] */
-    uint32_t attn_par_min; /* decode attention uses all cores above this many positions */
+    uint16_t *kc, *vc; /* fp16, per (layer, KV head): K in 4-position blocks [t/4][hd][4], V [t][hd] */
+    uint32_t attn_par_min; /* decode attention runs the KV heads on separate cores above this many positions */
+    float *att_sc;         /* attention score scratch, att_sc_per floats per OpenMP thread */
+    size_t att_sc_per;
     uint32_t pos;
     float *rope_cos, *rope_sin; /* [ctx][hd/2] */
     float *x, *h, *qkv, *att, *gu, *act, *logits, *tmp;

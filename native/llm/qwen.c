@@ -3,8 +3,11 @@
 
 #include "cpu_gemm.h"
 
+#define ATT_MAXG 8 /* most query heads per KV head the attention kernels hold in registers */
+
 #include <arm_neon.h>
 #include <math.h>
+#include <omp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -147,13 +150,14 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
     if (m->n_layer > QWEN_MAX_LAYERS || !m->n_head || m->d % m->n_head || m->n_head % m->n_kv)
         return err_out(err, errlen, "unsupported model geometry", NULL);
     m->hd = m->d / m->n_head;
-    if (m->hd != 64 || ctx > 8192 || ctx < 16)
-        return err_out(err, errlen, "this build needs head_dim 64 and 16 <= ctx <= 8192", NULL);
+    if (m->hd != 64 || m->n_head / m->n_kv > ATT_MAXG || ctx > 8192 || ctx < 16 || ctx % 4)
+        return err_out(err, errlen, "this build needs head_dim 64, <= 8 query heads per KV head and 16 <= ctx <= 8192 "
+                                    "(a multiple of 4)", NULL);
     m->qkv_rows = m->d + 2 * m->n_kv * m->hd;
     m->ctx = ctx;
-    /* Decode attention stays on one core: waking OpenMP workers for it made the following o_proj
-     * GEMV ~70% slower on the GPU (measured: 6.0 vs 3.4 ms/token over 24 layers). */
-    m->attn_par_min = getenv("PIGPT_ATTN_PAR") ? (uint32_t)atoi(getenv("PIGPT_ATTN_PAR")) : 4096;
+    /* Decode attention stays on one core below this many positions: waking OpenMP workers for it
+     * made the following o_proj GEMV ~70% slower on the GPU (6.0 vs 3.4 ms/token over 24 layers). */
+    m->attn_par_min = getenv("PIGPT_ATTN_PAR") ? (uint32_t)atoi(getenv("PIGPT_ATTN_PAR")) : 1024;
     const gguf_tensor *emb = gguf_find(g, "token_embd.weight");
     if (!emb || emb->dims[0] != m->d || (emb->type != GGUF_T_Q8_0 && emb->type != GGUF_T_Q4_0))
         return err_out(err, errlen, "token_embd.weight must be Q8_0 or Q4_0", NULL);
@@ -357,6 +361,8 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
     const size_t kv = (size_t)m->n_layer * ctx * m->n_kv * m->hd;
     m->kc = calloc(kv, 2);
     m->vc = calloc(kv, 2);
+    m->att_sc_per = (size_t)ATT_MAXG * (ctx + 32);
+    m->att_sc = malloc((size_t)omp_get_max_threads() * m->att_sc_per * sizeof(float));
     m->rope_cos = malloc((size_t)ctx * (m->hd / 2) * 4);
     m->rope_sin = malloc((size_t)ctx * (m->hd / 2) * 4);
     if (!m->rope_cos || !m->rope_sin)
@@ -375,7 +381,7 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
     m->act = calloc(F, 4);
     m->logits = calloc(m->lm.sh.rows, 4);
     m->tmp = calloc(m->lm.sh.rows > 4 * F ? m->lm.sh.rows : 4 * F, 4);
-    if (!m->kc || !m->vc || !m->x || !m->h || !m->qkv || !m->att || !m->gu || !m->act || !m->logits || !m->tmp)
+    if (!m->kc || !m->vc || !m->att_sc || !m->x || !m->h || !m->qkv || !m->att || !m->gu || !m->act || !m->logits || !m->tmp)
         return err_out(err, errlen, "out of memory", NULL);
     __asm__ volatile("dsb sy" ::: "memory");
     return 0;
@@ -396,6 +402,7 @@ void qwen_free(qwen *m)
     }
     free(m->kc);
     free(m->vc);
+    free(m->att_sc);
     free(m->x);
     free(m->h);
     free(m->qkv);
@@ -473,75 +480,169 @@ static void swiglu(float *act, const float *g, const float *u, uint32_t n)
         act[i] = g[i] / (1.0f + expf(-g[i])) * u[i];
 }
 
-static inline float32x4_t ld_h4(const uint16_t *p) { return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p))); }
+/* Attention, one KV head and the G query heads that share it at a time (G = 7 for Qwen2.5-0.5B).
+ *
+ * K is cached per (layer, KV head) in blocks of 4 positions, kb[t/4][d][4] (fp16): one 16-byte load
+ * is 2 dims x 4 positions and each converted vector feeds G heads' lane-FMAs from registers. V is
+ * cached per (layer, KV head) as [t][64]. The earlier head-at-a-time loop kept 16 q vectors live,
+ * spilled to the stack and ran at ~90 ns per head-position (tests/bench_attn.c). hd == 64. */
+static inline float32x4_t h4lo(uint16x8_t v) { return vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(v))); }
+static inline float32x4_t h4hi(uint16x8_t v) { return vcvt_high_f32_f16(vreinterpretq_f16_u16(v)); }
 
-/* One head over positions 0..n-1 of the fp16 cache (hd == 64). scores: n floats of scratch. */
-static void attn_head(const float *q, const uint16_t *kb, const uint16_t *vb, uint32_t kvd, uint32_t n, float scale,
-                      float *scores, float *out)
+/* sc[h][4b..4b+3] = scale * q_h . k_t for nblk blocks; lanes past the last position are don't-care */
+static inline __attribute__((always_inline)) void att_scores(const float *q, const uint16_t *kb, uint32_t nblk,
+                                                             float scale, float *sc, uint32_t ss, uint32_t G)
 {
-    float32x4_t qv[16];
-    for (int i = 0; i < 16; i++)
-        qv[i] = vld1q_f32(q + 4 * i);
-    float mx = -INFINITY;
-    for (uint32_t t = 0; t < n; t++) {
-        const uint16_t *kt = kb + (size_t)t * kvd;
-        float32x4_t a0 = vmulq_f32(qv[0], ld_h4(kt)), a1 = vmulq_f32(qv[1], ld_h4(kt + 4));
-        for (int i = 2; i < 16; i += 2) {
-            a0 = vfmaq_f32(a0, qv[i], ld_h4(kt + 4 * i));
-            a1 = vfmaq_f32(a1, qv[i + 1], ld_h4(kt + 4 * i + 4));
+    for (uint32_t b = 0; b < nblk; b++) {
+        const uint16_t *k = kb + (size_t)b * 256;
+        float32x4_t a[ATT_MAXG], c[ATT_MAXG];
+        for (uint32_t h = 0; h < G; h++)
+            a[h] = c[h] = vdupq_n_f32(0);
+        for (uint32_t d = 0; d < 64; d += 4) {
+            const uint16x8_t k01 = vld1q_u16(k + 4 * d), k23 = vld1q_u16(k + 4 * d + 8);
+            const float32x4_t k0 = h4lo(k01), k1 = h4hi(k01), k2 = h4lo(k23), k3 = h4hi(k23);
+            for (uint32_t h = 0; h < G; h++) {
+                const float32x4_t qh = vld1q_f32(q + h * 64 + d);
+                a[h] = vfmaq_laneq_f32(a[h], k0, qh, 0);
+                c[h] = vfmaq_laneq_f32(c[h], k1, qh, 1);
+                a[h] = vfmaq_laneq_f32(a[h], k2, qh, 2);
+                c[h] = vfmaq_laneq_f32(c[h], k3, qh, 3);
+            }
         }
-        float sc = vaddvq_f32(vaddq_f32(a0, a1)) * scale;
-        scores[t] = sc;
-        if (sc > mx)
-            mx = sc;
+        for (uint32_t h = 0; h < G; h++)
+            vst1q_f32(sc + h * ss + 4 * b, vmulq_n_f32(vaddq_f32(a[h], c[h]), scale));
     }
-    float32x4_t sum4 = vdupq_n_f32(0), mx4 = vdupq_n_f32(mx);
-    uint32_t t = 0;
-    for (; t + 4 <= n; t += 4) {
-        float32x4_t e = exp_ps(vsubq_f32(vld1q_f32(scores + t), mx4));
-        vst1q_f32(scores + t, e);
+}
+
+/* s[0..n-1] = softmax(s[0..n-1]) */
+static void softmax_n(float *s, uint32_t n)
+{
+    float32x4_t mx4 = vdupq_n_f32(-INFINITY);
+    uint32_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        mx4 = vmaxq_f32(mx4, vld1q_f32(s + i));
+    float mx = vmaxvq_f32(mx4);
+    for (; i < n; i++)
+        mx = fmaxf(mx, s[i]);
+    float32x4_t sum4 = vdupq_n_f32(0);
+    const float32x4_t m4 = vdupq_n_f32(mx);
+    for (i = 0; i + 4 <= n; i += 4) {
+        const float32x4_t e = exp_ps(vsubq_f32(vld1q_f32(s + i), m4));
+        vst1q_f32(s + i, e);
         sum4 = vaddq_f32(sum4, e);
     }
     float sum = vaddvq_f32(sum4);
-    for (; t < n; t++) {
-        scores[t] = expf(scores[t] - mx);
-        sum += scores[t];
+    for (; i < n; i++) {
+        s[i] = expf(s[i] - mx);
+        sum += s[i];
     }
     const float inv = 1.0f / sum;
-    float32x4_t o[16];
-    for (int i = 0; i < 16; i++)
-        o[i] = vdupq_n_f32(0);
-    for (t = 0; t < n; t++) {
-        const uint16_t *vt = vb + (size_t)t * kvd;
-        float32x4_t p = vdupq_n_f32(scores[t] * inv);
-        for (int i = 0; i < 16; i++)
-            o[i] = vfmaq_f32(o[i], p, ld_h4(vt + 4 * i));
-    }
-    for (int i = 0; i < 16; i++)
-        vst1q_f32(out + 4 * i, o[i]);
+    const float32x4_t inv4 = vdupq_n_f32(inv);
+    for (i = 0; i + 4 <= n; i += 4)
+        vst1q_f32(s + i, vmulq_f32(vld1q_f32(s + i), inv4));
+    for (; i < n; i++)
+        s[i] *= inv;
 }
 
-/* attention of query q (all heads) at position m->pos over the cache of layer l */
+/* out[h] = sum_{t<n} p[h][t] v[t] for G heads. Positions go in tiles of 32 so a tile's V rows (4 KB)
+ * stay in L1 while the 8 chunks of 8 dims pass over them. */
+static inline __attribute__((always_inline)) void att_values(const float *p, uint32_t ps, const uint16_t *v, uint32_t n,
+                                                             float *out, uint32_t G)
+{
+    memset(out, 0, (size_t)G * 64 * sizeof(float));
+    for (uint32_t t0 = 0; t0 < n; t0 += 32) {
+        const uint32_t t1 = t0 + 32 < n ? t0 + 32 : n;
+        for (uint32_t d0 = 0; d0 < 64; d0 += 8) {
+            float32x4_t o[ATT_MAXG], e[ATT_MAXG];
+            for (uint32_t h = 0; h < G; h++) {
+                o[h] = vld1q_f32(out + h * 64 + d0);
+                e[h] = vld1q_f32(out + h * 64 + d0 + 4);
+            }
+            uint32_t t = t0;
+            for (; t + 4 <= t1; t += 4) {
+                const uint16_t *r = v + (size_t)t * 64 + d0;
+                const uint16x8_t r0 = vld1q_u16(r), r1 = vld1q_u16(r + 64), r2 = vld1q_u16(r + 128),
+                                 r3 = vld1q_u16(r + 192);
+                const float32x4_t a0 = h4lo(r0), b0 = h4hi(r0), a1 = h4lo(r1), b1 = h4hi(r1);
+                const float32x4_t a2 = h4lo(r2), b2 = h4hi(r2), a3 = h4lo(r3), b3 = h4hi(r3);
+                for (uint32_t h = 0; h < G; h++) {
+                    const float32x4_t ph = vld1q_f32(p + h * ps + t);
+                    o[h] = vfmaq_laneq_f32(o[h], a0, ph, 0);
+                    e[h] = vfmaq_laneq_f32(e[h], b0, ph, 0);
+                    o[h] = vfmaq_laneq_f32(o[h], a1, ph, 1);
+                    e[h] = vfmaq_laneq_f32(e[h], b1, ph, 1);
+                    o[h] = vfmaq_laneq_f32(o[h], a2, ph, 2);
+                    e[h] = vfmaq_laneq_f32(e[h], b2, ph, 2);
+                    o[h] = vfmaq_laneq_f32(o[h], a3, ph, 3);
+                    e[h] = vfmaq_laneq_f32(e[h], b3, ph, 3);
+                }
+            }
+            for (; t < t1; t++) {
+                const uint16x8_t r0 = vld1q_u16(v + (size_t)t * 64 + d0);
+                const float32x4_t a0 = h4lo(r0), b0 = h4hi(r0);
+                for (uint32_t h = 0; h < G; h++) {
+                    const float32x4_t ph = vdupq_n_f32(p[h * ps + t]);
+                    o[h] = vfmaq_f32(o[h], a0, ph);
+                    e[h] = vfmaq_f32(e[h], b0, ph);
+                }
+            }
+            for (uint32_t h = 0; h < G; h++) {
+                vst1q_f32(out + h * 64 + d0, o[h]);
+                vst1q_f32(out + h * 64 + d0 + 4, e[h]);
+            }
+        }
+    }
+}
+
+static inline __attribute__((always_inline)) void att_group_g(const qwen *m, uint32_t l, uint32_t g, const float *q,
+                                                              uint32_t n, float *out, float *sc, uint32_t G)
+{
+    const size_t base = ((size_t)l * m->n_kv + g) * m->ctx * 64;
+    const uint32_t nblk = (n + 3) / 4;
+    const uint32_t ss = ((4 * nblk + 15) / 16 | 1) * 16; /* odd number of cache lines: rows spread over L1 sets */
+    att_scores(q, m->kc + base, nblk, 1.0f / sqrtf(64.0f), sc, ss, G);
+    for (uint32_t h = 0; h < G; h++)
+        softmax_n(sc + (size_t)h * ss, n);
+    att_values(sc, ss, m->vc + base, n, out, G);
+}
+
+/* the query heads of KV head g (q, out: G x 64) at layer l over positions 0..n-1; sc: att_sc_per floats */
+static void att_group(const qwen *m, uint32_t l, uint32_t g, const float *q, uint32_t n, float *out, float *sc)
+{
+    const uint32_t G = m->n_head / m->n_kv;
+    if (G == 7) /* Qwen2.5-0.5B: 14 query heads over 2 KV heads; a constant G keeps the heads in registers */
+        att_group_g(m, l, g, q, n, out, sc, 7);
+    else
+        att_group_g(m, l, g, q, n, out, sc, G);
+}
+
+/* decode: attention of query q (all heads) at position m->pos over the cache of layer l */
 static void attention(qwen *m, uint32_t l, const float *q, float *out)
 {
-    const uint32_t hd = m->hd, kvd = m->n_kv * hd, group = m->n_head / m->n_kv, n = m->pos + 1;
-    const float scale = 1.0f / sqrtf((float)hd);
-    const uint16_t *kb = m->kc + (size_t)l * m->ctx * kvd, *vb = m->vc + (size_t)l * m->ctx * kvd;
-#pragma omp parallel for schedule(static) if (n > m->attn_par_min)
-    for (uint32_t h = 0; h < m->n_head; h++) {
-        float scores[8192];
-        const uint32_t kvh = h / group;
-        attn_head(q + h * hd, kb + kvh * hd, vb + kvh * hd, kvd, n, scale, scores, out + h * hd);
+    const uint32_t G = m->n_head / m->n_kv, n = m->pos + 1;
+    if (n > m->attn_par_min) {
+#pragma omp parallel for schedule(static)
+        for (uint32_t g = 0; g < m->n_kv; g++)
+            att_group(m, l, g, q + g * G * 64, n, out + g * G * 64, m->att_sc + omp_get_thread_num() * m->att_sc_per);
+        return;
     }
+    for (uint32_t g = 0; g < m->n_kv; g++)
+        att_group(m, l, g, q + g * G * 64, n, out + g * G * 64, m->att_sc);
 }
 
 static void store_kv(qwen *m, uint32_t l, uint32_t pos, const float *k, const float *v)
 {
-    const uint32_t kvd = m->n_kv * m->hd;
-    uint16_t *kd = m->kc + ((size_t)l * m->ctx + pos) * kvd, *vd = m->vc + ((size_t)l * m->ctx + pos) * kvd;
-    for (uint32_t i = 0; i < kvd; i += 4) {
-        vst1_u16(kd + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(k + i))));
-        vst1_u16(vd + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(v + i))));
+    for (uint32_t g = 0; g < m->n_kv; g++) {
+        const size_t base = ((size_t)l * m->n_kv + g) * m->ctx * 64;
+        uint16_t *kd = m->kc + base + (size_t)(pos & ~3u) * 64 + (pos & 3u), *vd = m->vc + base + (size_t)pos * 64;
+        for (uint32_t d = 0; d < 64; d += 4) {
+            const uint16x4_t kh = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(k + g * 64 + d)));
+            vst1_lane_u16(kd + 4 * d, kh, 0);
+            vst1_lane_u16(kd + 4 * d + 4, kh, 1);
+            vst1_lane_u16(kd + 4 * d + 8, kh, 2);
+            vst1_lane_u16(kd + 4 * d + 12, kh, 3);
+            vst1_u16(vd + d, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(v + g * 64 + d))));
+        }
     }
 }
 
@@ -789,16 +890,13 @@ static const float *prefill_chunk(qwen *m, const int *tok, uint32_t T, int want_
             store_kv(m, l, pos0 + t, row + D, row + D + kvd);
         }
         const uint64_t ta0 = v3d_now_ns();
-        { /* causal attention: token t sees positions <= pos0 + t; (token, head) pairs in parallel */
-            const uint32_t group = m->n_head / m->n_kv;
-            const float scale = 1.0f / sqrtf((float)hd);
-            const uint16_t *kb = m->kc + (size_t)l * m->ctx * kvd, *vb = m->vc + (size_t)l * m->ctx * kvd;
-#pragma omp parallel for schedule(dynamic, 4)
-            for (uint32_t th = 0; th < T * m->n_head; th++) {
-                float scores[8192];
-                const uint32_t t = th / m->n_head, h = th % m->n_head, kvh = h / group;
-                attn_head(PB.QKV + (size_t)t * Q + h * hd, kb + kvh * hd, vb + kvh * hd, kvd, pos0 + t + 1, scale,
-                          scores, PB.ATT + (size_t)t * D + h * hd);
+        { /* causal attention: token t sees positions <= pos0 + t; (token, KV head) pairs in parallel */
+            const uint32_t G = m->n_head / m->n_kv;
+#pragma omp parallel for schedule(dynamic, 1)
+            for (uint32_t tg = 0; tg < T * m->n_kv; tg++) {
+                const uint32_t t = tg / m->n_kv, g = tg % m->n_kv;
+                att_group(m, l, g, PB.QKV + (size_t)t * Q + g * G * hd, pos0 + t + 1, PB.ATT + (size_t)t * D + g * G * hd,
+                          m->att_sc + omp_get_thread_num() * m->att_sc_per);
             }
         }
         m->st.pf_attn_ns += (double)(v3d_now_ns() - ta0);
