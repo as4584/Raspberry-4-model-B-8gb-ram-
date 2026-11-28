@@ -180,10 +180,15 @@ int qwen_load(qwen *m, const char *path, uint32_t ctx, const int32_t *keep_ids, 
         qlayer *L = &m->L[l];
         /* kernels per matrix (measured, tests/test_gemv): q|k|v keeps one 64-row group per item
          * (9 two-group items would idle QPUs); the rest reuse each x block for two groups */
-        if (add_mat(m, &L->qkv, m->qkv_rows, D, 1, 4, SLOT_QKV, &w_used, &s_used, &u_used) ||
-            add_mat(m, &L->o, D, D, 1, 8, SLOT_O, &w_used, &s_used, &u_used) ||
-            add_mat(m, &L->gu, 2 * F, D, 1, 8, SLOT_GU, &w_used, &s_used, &u_used) ||
-            add_mat(m, &L->down, D, F, 2, 8, SLOT_DOWN, &w_used, &s_used, &u_used))
+        uint32_t cfg[4][2] = {{1, 4}, {1, 8}, {1, 8}, {2, 8}}; /* {slices, rpl}: qkv, o, gate_up, down */
+        const char *ce[4] = {"PIGPT_QKV", "PIGPT_O", "PIGPT_GU", "PIGPT_DOWN"}; /* experiments: "S,rpl" */
+        for (int i = 0; i < 4; i++)
+            if (getenv(ce[i]))
+                sscanf(getenv(ce[i]), "%u,%u", &cfg[i][0], &cfg[i][1]);
+        if (add_mat(m, &L->qkv, m->qkv_rows, D, cfg[0][0], cfg[0][1], SLOT_QKV, &w_used, &s_used, &u_used) ||
+            add_mat(m, &L->o, D, D, cfg[1][0], cfg[1][1], SLOT_O, &w_used, &s_used, &u_used) ||
+            add_mat(m, &L->gu, 2 * F, D, cfg[2][0], cfg[2][1], SLOT_GU, &w_used, &s_used, &u_used) ||
+            add_mat(m, &L->down, D, F, cfg[3][0], cfg[3][1], SLOT_DOWN, &w_used, &s_used, &u_used))
             return err_out(err, errlen, "matrix shape does not fit the GPU kernel", NULL);
     }
     m->lm_n = keep_ids && n_keep ? n_keep : m->vocab;
@@ -707,6 +712,30 @@ static void embed_row(const qwen *m, int tok, float *out)
 
 /* ---------- GPU matvec ---------- */
 
+/* Copy n floats out of a write-combined (uncached) GPU mapping. Each uncached load is its own bus
+ * transaction, so throughput follows the number in flight: eight 64-byte loads per step read at
+ * ~1.38 GB/s vs ~0.68 GB/s for memcpy (tests/probe_wcread.c). */
+static void wc_read(float *dst, const float *src, size_t n)
+{
+    size_t i = 0;
+    for (; i + 128 <= n; i += 128) {
+        const float32x4x4_t a = vld1q_f32_x4(src + i), b = vld1q_f32_x4(src + i + 16);
+        const float32x4x4_t c = vld1q_f32_x4(src + i + 32), d = vld1q_f32_x4(src + i + 48);
+        const float32x4x4_t e = vld1q_f32_x4(src + i + 64), f = vld1q_f32_x4(src + i + 80);
+        const float32x4x4_t g = vld1q_f32_x4(src + i + 96), h = vld1q_f32_x4(src + i + 112);
+        vst1q_f32_x4(dst + i, a);
+        vst1q_f32_x4(dst + i + 16, b);
+        vst1q_f32_x4(dst + i + 32, c);
+        vst1q_f32_x4(dst + i + 48, d);
+        vst1q_f32_x4(dst + i + 64, e);
+        vst1q_f32_x4(dst + i + 80, f);
+        vst1q_f32_x4(dst + i + 96, g);
+        vst1q_f32_x4(dst + i + 112, h);
+    }
+    if (i < n)
+        memcpy(dst + i, src + i, (n - i) * sizeof(float));
+}
+
 static void gemv(qwen *m, const qmat *mt, const float *in, float *out)
 {
     uint64_t t0 = v3d_now_ns();
@@ -720,10 +749,17 @@ static void gemv(qwen *m, const qmat *mt, const float *in, float *out)
     const uint32_t R = mt->sh.rows, S = mt->sh.slices;
     const float *o = (const float *)((const uint8_t *)m->obo.cpu + m->o_off[mt->slot]);
     if (S == 1) {
-        memcpy(out, o, R * 4u);
+        wc_read(out, o, R);
     } else {
-        memcpy(m->tmp, o, (size_t)R * S * 4u); /* one sequential pass over write-combined memory */
-        for (uint32_t r = 0; r < R; r++) {
+        wc_read(m->tmp, o, (size_t)R * S); /* one sequential pass over write-combined memory */
+        uint32_t r = 0;
+        for (; r + 4 <= R; r += 4) {
+            float32x4_t s = vld1q_f32(m->tmp + r);
+            for (uint32_t k = 1; k < S; k++)
+                s = vaddq_f32(s, vld1q_f32(m->tmp + (size_t)k * R + r));
+            vst1q_f32(out + r, s);
+        }
+        for (; r < R; r++) {
             float s = 0;
             for (uint32_t k = 0; k < S; k++)
                 s += m->tmp[k * R + r];

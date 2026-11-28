@@ -76,6 +76,14 @@ static int check_shape(v3d_dev *d, uint32_t R, uint32_t K, uint32_t S, uint32_t 
     }
     q4_pack(&sh, u, dw, g.w.cpu, g.s.cpu);
     q4_quant_x(&sh, x, g.x.cpu, xq, dx);
+    int bad_stream = 0;
+    if (rpl != 2) { /* the fast NEON stream writer (no xq/dx outputs) must match the scalar one bit for bit */
+        const size_t sw = q4_stream_words(&sh);
+        uint32_t *fast = malloc(sw * 4);
+        q4_quant_x(&sh, x, fast, NULL, NULL);
+        bad_stream = memcmp(fast, g.x.cpu, sw * 4) != 0;
+        free(fast);
+    }
     q4_ref(&sh, u, dw, xq, dx, ref);
     memset(g.out.cpu, 0xff, R * S * 4u);
     __sync_synchronize();
@@ -96,7 +104,9 @@ static int check_shape(v3d_dev *d, uint32_t R, uint32_t K, uint32_t S, uint32_t 
             }
         }
     }
-    printf("gemv rpl=%u %6u x %4u / S=%u: wait=%d, %d/%u mismatches", rpl, R, K, S, r, bad, R * S);
+    printf("gemv rpl=%u %6u x %4u / S=%u: wait=%d, %d/%u mismatches%s", rpl, R, K, S, r, bad, R * S,
+           bad_stream ? ", FAST STREAM DIFFERS" : "");
+    bad += bad_stream;
     if (bad)
         printf(" (worst out[%u] got %g want %g)", wi, o[wi], ref[wi]);
     printf("\n");

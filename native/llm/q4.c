@@ -5,6 +5,7 @@
 
 #include <arm_neon.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 int q4_shape_init(q4_shape *sh, uint32_t rows, uint32_t cols, uint32_t slices, uint32_t rpl)
@@ -152,11 +153,34 @@ uint32_t q4_stream_words(const q4_shape *sh) { return sh->slices * slice_words(s
 /* Fast path for the 4/8-rows-per-lane kernels (the engine's hot path, ~100 calls per token):
  * NEON quantization, one block assembled in cached memory, then one sequential copy into the
  * write-combined stream. Same rounding as the reference path (round half to even). */
-static void quant_x_x4(const q4_shape *sh, const float *x, uint32_t *stream)
+/* The x4 stream block layout gen.py emits today: x0-3 V4 x4-11 V4 x12-19 V2 x20-23 V4 x24-31 V4 C' dx
+ * (1000 = vec4 config, 1001 = vec2 config, 32 = dx, 33 = C'). quant_x_x4 writes this layout with
+ * vector stores and falls back to the table walk if the generator ever changes it. */
+static const uint16_t X4_LAYOUT[] = {0,  1,  2,  3,    1000, 4,  5,  6,  7,  8,  9,  10, 11, 1000,
+                                     12, 13, 14, 15,   16,   17, 18, 19, 1001, 20, 21, 22, 23, 1000,
+                                     24, 25, 26, 27,   28,   29, 30, 31, 1000, 33, 32};
+
+static void quant_x_x4(const q4_shape *sh, const float *x, uint32_t *wc_stream)
 {
     const uint32_t nbs = sh->blocks_per_slice, per_slice = slice_words(sh);
+    /* Built in cached memory, then one sequential copy into the write-combined stream: scattered
+     * 4- and 16-byte stores straight into the mapping ran ~25% slower than the whole x-quant. */
+    static __thread uint32_t *buf;
+    static __thread size_t cap;
+    const size_t words = (size_t)sh->slices * per_slice;
+    if (words > cap) {
+        free(buf);
+        cap = words + 1024;
+        buf = malloc(cap * 4);
+        if (!buf) {
+            cap = 0;
+            return;
+        }
+    }
+    uint32_t *stream = buf;
     const int32x4_t lim = vdupq_n_s32(127), nlim = vdupq_n_s32(-127);
     uint32_t blk[34], out[GEMVX4_PATTERN_LEN + 4];
+    const int fixed = sizeof X4_LAYOUT == sizeof GEMVX4_PATTERN && !memcmp(X4_LAYOUT, GEMVX4_PATTERN, sizeof X4_LAYOUT);
     for (uint32_t sl = 0; sl < sh->slices; sl++) {
         uint32_t *o = stream + sl * per_slice;
         uint32_t pro[2 * GEMVX4_PF + 2];
@@ -175,14 +199,39 @@ static void quant_x_x4(const q4_shape *sh, const float *x, uint32_t *stream)
             }
             float amax = vmaxvq_f32(m), dx = amax / 127.0f, inv = dx > 0 ? 1.0f / dx : 0.0f;
             int32x4_t sum = vdupq_n_s32(0);
+            uint32x4_t q[8];
             for (int i = 0; i < 8; i++) {
-                int32x4_t q = vcvtnq_s32_f32(vmulq_n_f32(a[i], inv));
-                q = vmaxq_s32(vminq_s32(q, lim), nlim);
-                sum = vaddq_s32(sum, q);
-                vst1q_u32(blk + 4 * i, vreinterpretq_u32_s32(q));
+                int32x4_t qi = vcvtnq_s32_f32(vmulq_n_f32(a[i], inv));
+                qi = vmaxq_s32(vminq_s32(qi, lim), nlim);
+                sum = vaddq_s32(sum, qi);
+                q[i] = vreinterpretq_u32_s32(qi);
             }
-            memcpy(&blk[32], &dx, 4);
-            blk[33] = (uint32_t)(8 * vaddvq_s32(sum)) * 65537u - 32768u;
+            uint32_t dxw;
+            memcpy(&dxw, &dx, 4);
+            const uint32_t cp = (uint32_t)(8 * vaddvq_s32(sum)) * 65537u - 32768u;
+            if (fixed) {
+                vst1q_u32(o, q[0]);
+                o[4] = GEMVX4_CFG_V4;
+                vst1q_u32(o + 5, q[1]);
+                vst1q_u32(o + 9, q[2]);
+                o[13] = GEMVX4_CFG_V4;
+                vst1q_u32(o + 14, q[3]);
+                vst1q_u32(o + 18, q[4]);
+                o[22] = GEMVX4_CFG_V2;
+                vst1q_u32(o + 23, q[5]);
+                o[27] = GEMVX4_CFG_V4;
+                vst1q_u32(o + 28, q[6]);
+                vst1q_u32(o + 32, q[7]);
+                o[36] = GEMVX4_CFG_V4;
+                o[37] = cp;
+                o[38] = dxw;
+                o += GEMVX4_PATTERN_LEN;
+                continue;
+            }
+            for (int i = 0; i < 8; i++)
+                vst1q_u32(blk + 4 * i, q[i]);
+            blk[32] = dxw;
+            blk[33] = cp;
             for (uint32_t i = 0; i < GEMVX4_PATTERN_LEN; i++) {
                 uint32_t e = GEMVX4_PATTERN[i];
                 out[i] = e == 1000 ? GEMVX4_CFG_V4 : e == 1001 ? GEMVX4_CFG_V2 : e == 1002 ? GEMVX4_CFG_PF : blk[e];
@@ -191,6 +240,7 @@ static void quant_x_x4(const q4_shape *sh, const float *x, uint32_t *stream)
             o += GEMVX4_PATTERN_LEN;
         }
     }
+    memcpy(wc_stream, buf, words * 4);
 }
 
 void q4_quant_x(const q4_shape *sh, const float *x, uint32_t *stream, int8_t *xq, float *dxo)
