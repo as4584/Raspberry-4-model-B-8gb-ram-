@@ -128,7 +128,9 @@ void gemm_q40_q8(const q40_rows *W, uint32_t R, uint32_t K, const q8blk *X, uint
         Xs = pk;
     }
     const int packed = Xs != X;
-#pragma omp parallel for schedule(static)
+    /* dynamic: a thread preempted by another process (TTS, ASR, asterisk) no longer holds up the
+     * whole region - receptionist TTFT p50 242 -> 227 ms, max 324 -> 297 (two runs each) */
+#pragma omp parallel for schedule(dynamic, 8)
     for (uint32_t gi = 0; gi < ngroups; gi++) {
         const uint32_t r0 = gi * 4;
         const uint8_t *rows[4];
