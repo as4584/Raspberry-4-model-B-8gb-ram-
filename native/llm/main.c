@@ -177,6 +177,19 @@ static int cb_piece(void *t, int id, char *buf, int cap)
 }
 static int cb_eog(void *t, int id) { return llama_vocab_is_eog(((tokenizer *)t)->vocab, id); }
 
+/* srv_model for the Qwen engine */
+static const float *q_prefill(void *m, const int *t, uint32_t n) { return qwen_prefill(m, t, n); }
+static const float *q_step(void *m, int tok) { return qwen_step(m, tok, 1); }
+static int q_pick(void *m, const float *lg) { return qwen_pick(m, lg, 16); }
+static void q_reset_stats(void *m) { memset(&((qwen *)m)->st, 0, sizeof((qwen *)m)->st); }
+static int q_describe(void *m, char *b, size_t cap)
+{
+    const qwen_stats *s = &((qwen *)m)->st;
+    const double n = s->tokens ? (double)s->tokens : 1.0;
+    return snprintf(b, cap, "per decode token: gpu %.1f, x-quant %.2f, readback %.2f, attn %.2f ms", s->gpu_ns / 1e6 / n,
+                    s->quant_ns / 1e6 / n, s->read_ns / 1e6 / n, s->attn_ns / 1e6 / n);
+}
+
 static void silent_log(enum ggml_log_level level, const char *text, void *ud)
 {
     (void)level;
@@ -261,7 +274,8 @@ int main(int argc, char **argv)
             return 1;
         }
         free(kp);
-        srv_ctx sc = {&ms, &ts, cb_encode, cb_piece, cb_eog, calloc(ctx, sizeof(int)), 0};
+        srv_ctx sc = {{&ms, ctx, &ms.pos, q_prefill, q_step, q_pick, q_reset_stats, q_describe},
+                      &ts, cb_encode, cb_piece, cb_eog, calloc(ctx, sizeof(int)), 0};
         return pigpt_serve(&sc, host, port);
     }
     if (!model_path || !prompt) {

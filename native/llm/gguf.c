@@ -69,6 +69,7 @@ static uint64_t tensor_bytes(uint32_t type, uint64_t elems)
     case GGUF_T_F16: return elems * 2;
     case GGUF_T_Q4_0: return elems / 32 * 18;
     case GGUF_T_Q8_0: return elems / 32 * 34;
+    case GGUF_T_Q6_K: return elems / 256 * 210;
     default: return 0;
     }
 }

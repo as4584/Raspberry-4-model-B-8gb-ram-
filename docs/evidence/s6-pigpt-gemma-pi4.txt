@@ -1,0 +1,51 @@
+pigpt-gemma (Gemma 4 E2B on the Pi 4 GPU) vs llama.cpp - raw evidence, 2026-11-30 (Laptop 1 session, lab only, NOT deployed)
+
+Hardware: Raspberry Pi 4 Model B 8 GB ("lex-receptionist-pi"), vcgencmd get_throttled = 0x0 before and after every run
+  all runs under /var/tmp/llm/guard.sh (no call active; nice 19; job killed if a call starts)
+  journalctl -k "Resetting GPU": 0 in the 3 hours of Gemma runs
+Model: google/gemma-4-E2B-it-qat-q4_0-gguf@675cff42 gemma-4-E2B_q4_0-it.gguf
+  sha256 fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634 (Apache-2.0)
+  MTP draft head (llama.cpp comparison only): ggml-org/gemma-4-E2B-it-GGUF@2a8538c2 mtp-gemma-4-E2B-it-Q4_0.gguf, sha256 718d3a44...
+llama.cpp: ~/opt/llama.cpp-v1.0.0 (b1b770d), -t 4; graph reference: src/models/gemma4.cpp
+pigpt-gemma: native/llm (main_gemma.c, gemma.c), branch feat/pi-gpu-llm
+
+== 1. Correctness: next-token distributions (exact Q6_K head, soft-capped)
+"The capital of France is" (6 tokens incl. BOS)
+  llama.cpp            Paris 0.8560 | ** 0.1343 | France 0.0025 | the 0.0014 | (space) 0.0006
+  pigpt float ref      Paris 0.8509 | ** 0.1389 | France 0.0025 | the 0.0016 | (space) 0.0007
+  pigpt engine         Paris 0.8475 | ** 0.1429 | France 0.0024 | the 0.0014 | (space) 0.0007
+Bake-off system prompt + "How much is a website?" in Gemma 4's template (756 tokens: past the 512-token sliding window)
+  llama.cpp            A 0.6957 | The 0.0618 | Our 0.0399 | Websites 0.0360 | Website 0.0241
+  pigpt engine         A 0.6903 | The 0.0613 | Our 0.0435 | Websites 0.0314 | Website 0.0244
+GPU decode steps vs the float reference (--check 6, "Hi, thanks for calling. How can I help you today?"):
+  top-1 agreement 6/6, final hidden state rel. rms 0.031-0.045 (int8 activations, as llama.cpp's Q8_0)
+
+== 2. Receptionist turns (same 6 turns, same template, system prompt cached first, max 48 tokens)
+llama.cpp (lab/bakeoff/pi_converse.py, /v1/chat/completions, 2026-11-29):
+  plain          MEDIAN TTFT 1874 ms, decode 2.12 tok/s
+  + MTP draft    MEDIAN TTFT 1786 ms, decode 2.50 tok/s (draft acceptance 48-66 %)
+pigpt-gemma (/completion, prompts rendered by llama-server /apply-template; final build):
+  system prompt: 752 tokens in 65.8 s (once; cached afterwards)
+  How much is a website?             prompt  11 tok   1114 ms | TTFT   1115 ms |  3.58 tok/s (15) | 'A website starts at one thousand dollars plus ten dollars a month for '
+  Can you make my bakery show up on  prompt  16 tok   1513 ms | TTFT   1514 ms |  3.72 tok/s (29) | 'I can certainly help you with that. Alex builds Google listing setups.'
+  Wait, am I talking to a real perso prompt  15 tok   1442 ms | TTFT   1442 ms |  3.74 tok/s (35) | "I am LexMakesIt's AI receptionist. I can connect you with Alex. Would "
+  Can Alex call me Saturday at nine  prompt  15 tok   1452 ms | TTFT   1452 ms |  3.73 tok/s (32) | 'Alex is available for free calls Monday through Friday from nine a.m. '
+  Do you guys build mobile apps too? prompt  13 tok   1322 ms | TTFT   1322 ms |  3.47 tok/s (10) | 'Yes, Alex builds custom apps for local businesses.'
+  Hola, ¿cuánto cuesta una página we prompt  15 tok   1433 ms | TTFT   1433 ms |  3.70 tok/s (26) | 'A website starts at one thousand dollars plus ten dollars a month for '
+  MEDIAN TTFT 1438 ms, decode 3.71 tok/s
+  server log, at position ~787: per decode token: step 259.1 ms (gpu 221.1, attention 16.10, ple 7.61)
+  => vs llama.cpp: decode 1.75x, TTFT -23 % (1.30x); vs llama.cpp + MTP: decode 1.48x, TTFT -19 %
+
+== 3. Per decode token (CLI, position ~350, final settings)
+gpu 220.3 ms (qkv 16.3, o 18.3, gate_up 102.4, down 52.6, pgate 3.42, pproj 3.25, lm_head 24.0), x-quant 2.44,
+readback 6.01, attention 10.79, ple 7.93, rest 5.22 ms; step 252.7 ms; 211 GPU dispatches
+lm_head: 161,956 Latin-script rows (Gemma ids are not frequency-ordered: a 100k id cut drops 26 % of receptionist text tokens)
+prefill (CPU GEMM): 326 tokens in 27.6 s (11.8 tok/s): gemm 24.2 s, attention 1.0 s, ple 1.1 s
+
+== 4. Tuning record (step time per token)
+first working build             259 ms/token at pos ~25 (3.86 tok/s); 293 ms at pos ~790 (attention 52 ms on one core)
+down_proj 8 K slices (was 2)    down 58.7 -> 51.1 ms
+4-core attention, merged parts  attention 52 -> 16.6 ms at pos ~790
+GOMP_SPINCOUNT 2000             o_proj after the 4-core attention 31.3 -> 18.3 ms (20000: 20.2; 200000: 27.7)
+  (libgomp reads it at load time: main_gemma re-execs itself with the setting)
+batched PLE projection          prefill ple: one pass over the 27.5 MB F16 matrix per chunk instead of per token

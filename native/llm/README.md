@@ -4,6 +4,76 @@
 
 Status: lab only, on branch `feat/pi-gpu-llm`. It is **not deployed**, and the receptionist service does not use it. Production currently runs no LLM (`receptionist/brain.py`).
 
+A second binary, **`pigpt-gemma`**, runs Gemma 4 E2B on the same GPU path. Gemma 4 E2B won the model bake-off (`docs/models/bakeoff_2026-11-29.md`, branch `feat/model-bakeoff`). See [Gemma 4 E2B](#gemma-4-e2b-pigpt-gemma) below.
+
+## Gemma 4 E2B (pigpt-gemma)
+
+`pigpt-gemma` (`main_gemma.c`, `gemma.c`) runs Google's quantization-aware Q4_0 GGUF of Gemma 4 E2B (`google/gemma-4-E2B-it-qat-q4_0-gguf`). It shares the GPU kernels, the packing, the CPU GEMM and the server with the Qwen engine. The forward pass follows llama.cpp's `src/models/gemma4.cpp`.
+
+### Results
+
+Measured on the Pi, 2026-11-30, with the same six receptionist turns as the bake-off. The system prompt is cached and each turn generates up to 48 tokens at about 780 tokens of context. Raw output is in `docs/evidence/s6-pigpt-gemma-pi4.txt`.
+
+| | TTFT (median) | decode |
+|---|---|---|
+| llama.cpp (CPU, 4 threads) | 1.87 s | 2.12 tok/s |
+| llama.cpp + Gemma's MTP draft head | 1.79 s | 2.50 tok/s |
+| **pigpt-gemma** | **1.44 s** | **3.71 tok/s** |
+
+That is 1.75× faster decode and a 23% shorter wait for the first token than plain llama.cpp.
+
+The replies agree with llama.cpp's. The next-token distributions match within 0.006:
+- "Paris" 0.856 vs 0.848;
+- after the full 756-token receptionist prompt, past the 512-token sliding window, "A" 0.696 vs 0.690.
+
+GPU decode steps match the float reference 6 out of 6 times.
+
+A decode step at about 790 tokens of context takes 259 ms:
+
+| Part | Time | Share of the GPU ceiling |
+|---|---|---|
+| GPU total | 221 ms | |
+| — gate\|up | 102 ms | 76% of the 7.64 GB/s ceiling |
+| — down | 52 ms | |
+| — lm_head | 24 ms | 162k Latin-script rows |
+| Attention on 4 cores | 16 ms | |
+| PLE projection on the CPU | 7.5 ms | |
+| Readback and x streams | ~8.5 ms | |
+
+### What differs from the Qwen engine
+
+- **Per-layer embeddings (PLE).**
+  - Each token looks up a 35×256 Q6_K row.
+  - An F16 1536→8960 projection runs on the CPU, batched over prompt tokens so the 27.5 MB matrix is read once per chunk.
+  - Each layer gates with `inp_gate` (GPU), multiplies by its slice, projects back with `proj` (GPU), applies RMSNorm and adds the residual.
+- **Attention.**
+  - 8 query heads share 1 KV head.
+  - Head dim is 256 on the 28 sliding-window layers (window 512) and 512 on the 7 full layers.
+  - Q and K are RMS-normed and V is unit-normed. Scale is 1. RoPE is NEOX, with base 1e4 on sliding layers and 1e6 plus the stored `rope_freqs` factors on full layers.
+  - Layers 15–34 reuse the KV cache of layer 13 (sliding) or 14 (full).
+  - Decode splits the positions over 4 cores and merges the parts flash-style: 52 → 16.6 ms per token at about 790 positions.
+- **FFN.** GELU(tanh) gating. Layers 15–34 are double width (12,288).
+- **Head.** The tied Q6_K embedding with final soft-capping (30). A 162k-row Latin-script subset is requantized to Q4 for the GPU, and the top 16 are re-scored exactly.
+- **OpenMP.** Workers spin 2,000 times before sleeping. An immediate sleep slowed the o_proj GEMV that follows the attention from 18 to 31 ms per token. libgomp reads its settings when it loads, before `main`, so `main_gemma` re-execs itself with them set. The Qwen binary's `setenv("OMP_WAIT_POLICY", …)` in `main` therefore has no effect; that is left as is, so its published numbers keep the conditions they were measured under.
+
+### Run
+
+```sh
+./build.sh
+G=~/models/llm/bakeoff/gemma-4-E2B_q4_0-it.gguf
+./pigpt-gemma -m $G -p "The capital of France is" --top 5 [--ref]   # exact next-token distribution
+./pigpt-gemma -m $G -p "Hi, thanks for calling." --check 6           # GPU decode vs float reference
+./pigpt-gemma -m $G -p "$SYSTEM_PART" --turn "$TURN" -n 48           # turn TTFT and decode after a cached prompt
+./pigpt-gemma -m $G --serve --port 8189 --ctx 4096                  # llama.cpp-compatible /completion
+PG_DOWN=8,8 PG_GU=1,8 ./pigpt-gemma ...                             # GEMV split experiments ("slices,rpl")
+```
+
+### Next, by expected gain
+
+1. **Early prefill while the caller talks.** Prefill runs at about 12 tok/s on the CPU, so a 15-token turn costs about 1.3 s once the caller stops. Prefilling during speech leaves only the template tail.
+2. **MTP speculative decoding on the GPU.** It needs a GEMV kernel that applies one weight read to 2–4 token vectors.
+3. **The PLE projection on the GPU** saves about 6 ms per token. Its fidelity is untested.
+
 ## Results
 
 All numbers were measured on the Pi on 2026-11-28 with the same GGUF and greedy decoding, under the call guard (`nice 19`). `vcgencmd get_throttled` read `0x0` (no under-voltage since boot, ARM at 1.8 GHz). Raw output is in `docs/evidence/s6-pigpt-bench-pi4.txt`.
