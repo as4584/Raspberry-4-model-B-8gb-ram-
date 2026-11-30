@@ -103,7 +103,8 @@ The server binds 127.0.0.1:8189 by default.
 Each of these was measured on this Pi with the probes in `tests/`:
 
 - **GPU memory reads:**
-  - V3D streaming-read ceiling: **6.33 GB/s** (`probe_sum`).
+  - V3D streaming-read ceiling: **6.33 GB/s** with a sleeping wait (`probe_sum`), and **7.64 GB/s** when a CPU core spin-waits as pigpt does (`probe_mix`, 2026-11-30).
+  - The DRAM limit is shared. The CPU alone streams 3.6–4.0 GB/s, and CPU and GPU together reach only 7.0–7.2 GB/s (GPU 5.3 + CPU 1.7), less than the GPU alone (`probe_mix`). Weight reads therefore belong on the GPU; running CPU reads alongside them takes bandwidth from it.
   - GEMV share of that ceiling: lm_head 95 %, gate_up 86 %, down 77 %, q|k|v and o ~45–50 %.
   - The small matrices are dominated by per-dispatch cost and by row groups that don't divide evenly over 8 QPUs.
 - **Dispatch cost:**
