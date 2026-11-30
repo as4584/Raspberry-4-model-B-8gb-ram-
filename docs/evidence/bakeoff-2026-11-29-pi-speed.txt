@@ -1,0 +1,50 @@
+Model bake-off 2026-11-29: Pi 4 speed evidence (lex-receptionist-pi, llama.cpp v1.0.0 b1b770d, CPU -t 4)
+All runs under /var/tmp/llm/guard.sh (no call active, nice 19); vcgencmd get_throttled = 0x0 before and after.
+pi_converse: bake-off system prompt (752 tokens) cached with one warm-up request, then 6 independent caller turns, max 48 tokens,
+temperature 0.2 sampler. TTFT = caller-turn prompt time + one decode step. Files sha256-checked against the desktop manifest.
+
+== llama-bench baseline (-p 32 -n 32 -d 0,1024 -r 2)
+== qwen25-05b-receptionist-diverse-s1-Q4_0.gguf (330.17 MiB, 494.03 M params)
+pp32 29.63 +- 0.25 | tg32 9.69 +- 0.14 | pp32 @ d1024 19.31 +- 0.13 | tg32 @ d1024 7.75 +- 0.05
+== qwen2.5-1.5b-instruct-q4_k_m.gguf (1.04 GiB, 1.78 B params)
+pp32 8.86 +- 0.01 | tg32 3.50 +- 0.00 | pp32 @ d1024 6.90 +- 0.03 | tg32 @ d1024 2.98 +- 0.02
+
+== pi_converse, Gemma 4 E2B (google/gemma-4-E2B-it-qat-q4_0-gguf@675cff42, sha256 fa401b55...), MTP head ggml-org/gemma-4-E2B-it-GGUF@2a8538c2 mtp-gemma-4-E2B-it-Q4_0.gguf (sha256 718d3a44...)
+== gemma4-e2b (QAT Q4_0), llama.cpp CPU, no draft
+system prompt: 752 tokens in 44.2 s
+How much is a website?             prompt  11 tok  1136 ms | TTFT  1590 ms |  2.20 tok/s (16) | draft None/None | A website starts at one thousand dollars plus ten dollars a month for 
+Can you make my bakery show up on  prompt  16 tok  1481 ms | TTFT  1955 ms |  2.11 tok/s (30) | draft None/None | I can certainly help you with that. Alex builds Google listing setups.
+Wait, am I talking to a real perso prompt  15 tok  1398 ms | TTFT  1863 ms |  2.15 tok/s (18) | draft None/None | I am LexMakesIt's AI receptionist. I can connect you with Alex.
+Can Alex call me Saturday at nine  prompt  15 tok  1449 ms | TTFT  1928 ms |  2.09 tok/s (35) | draft None/None | Alex is available for free calls with him Monday through Friday from n
+Do you guys build mobile apps too? prompt  13 tok  1283 ms | TTFT  1754 ms |  2.12 tok/s (22) | draft None/None | Yes, Alex builds custom apps for local businesses. Would you like to s
+Hola, ¿cuánto cuesta una página we prompt  15 tok  1400 ms | TTFT  1884 ms |  2.07 tok/s (48) | draft None/None | A website starts at one thousand dollars plus ten dollars a month for 
+MEDIAN TTFT 1874 ms, decode 2.12 tok/s
+== gemma4-e2b + MTP draft head (Q4_0)
+system prompt: 752 tokens in 44.7 s
+How much is a website?             prompt  11 tok  1158 ms | TTFT  1512 ms |  2.82 tok/s (16) | draft 15/10 | A website starts at one thousand dollars plus ten dollars a month for 
+Can you make my bakery show up on  prompt  16 tok  1477 ms | TTFT  1969 ms |  2.03 tok/s (34) | draft 45/18 | I can certainly help you with that. Alex builds websites and sets up G
+Wait, am I talking to a real perso prompt  15 tok  1385 ms | TTFT  1822 ms |  2.29 tok/s (18) | draft 21/10 | I am LexMakesIt's AI receptionist. I can connect you with Alex.
+Can Alex call me Saturday at nine  prompt  15 tok  1394 ms | TTFT  1842 ms |  2.23 tok/s (35) | draft 42/21 | Alex is available for free calls with him Monday to Friday from nine a
+Do you guys build mobile apps too? prompt  13 tok  1273 ms | TTFT  1626 ms |  2.83 tok/s (22) | draft 21/15 | Yes, Alex builds custom apps for local businesses. Would you like to s
+Hola, ¿cuánto cuesta una página we prompt  15 tok  1382 ms | TTFT  1750 ms |  2.71 tok/s (48) | draft 47/31 | A website starts at one thousand dollars plus ten dollars a month for 
+MEDIAN TTFT 1786 ms, decode 2.50 tok/s
+throttled=0x0
+
+
+== pi_converse, others (medians)
+downloaded LFM3-1.7B-Q4_K_M.gguf
+== lfm3-17b Q4_K_M (as judged)
+MEDIAN TTFT 63969 ms, decode 2.89 tok/s
+downloaded LFM3-1.7B-QAD-Q4_0.gguf
+== lfm3-17b QAD-Q4_0 (Liquid's edge build)
+MEDIAN TTFT 67152 ms, decode 2.99 tok/s
+downloaded Qwen3.5-0.8B-Q4_K_M.gguf
+== qwen35-08b Q4_K_M
+MEDIAN TTFT 1758 ms, decode 4.55 tok/s
+== qwen25-15b Q4_K_M (already on the Pi)
+MEDIAN TTFT 2382 ms, decode 3.28 tok/s
+throttled=0x0
+
+
+LFM3 note: its TTFT includes re-reading the whole 752-token cached prompt on every independent turn: llama.cpp could not roll back
+this hybrid (conv) model's recurrent state to the end of the system prompt. Decode speed is unaffected.

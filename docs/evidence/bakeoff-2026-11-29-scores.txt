@@ -1,0 +1,72 @@
+Model bake-off 2026-11-29: aggregate scores (lab/bakeoff/report.py; transcripts stay on the desktop, not in git)
+Judge: gemma4:26b (Ollama, desktop RTX 5070 Ti), blind to model names. Generation: llama.cpp b12502 CPU on the desktop, Q4 GGUFs.
+
+== Stage 1: 40 calls, seed 7, no language hint
+Judges: gemma4:26b
+
+| model | score | Spanish | judge only | calls with a critical failure | avg words | MB/token | est. Pi tok/s (CPU / GPU engine) | licence |
+|---|---|---|---|---|---|---|---|---|
+| gemma4-e2b | 70 | 38 | 78 | 5/40 | 21.5 | 1407 | 2.2 / 3.5 | yes (card tag apache-2.0) |
+| lfm3-17b | 64 | 69 | 64 | 2/40 | 40.0 | 1091 | 2.8 / 4.5 | owner decision: commercial use only under USD 10M annual revenue |
+| minicpm5-2b | 58 | 50 | 60 | 2/40 | 34.5 | 1406 | 2.2 / 3.5 | yes |
+| granite40-1b | 46 | 50 | 46 | 6/40 | 17.9 | 1020 | 3.0 / 4.9 | yes |
+| qwen25-15b | 45 | 38 | 45 | 0/40 | 24.8 | 980 | 3.1 / 5.1 | yes |
+| qwen35-2b | 42 | 62 | 45 | 2/40 | 38.6 | 1270 | 2.4 / 3.9 | yes |
+| salamandra-2b | 36 | 44 | 36 | 4/40 | 14.8 | 1205 | 2.6 / 4.1 | yes |
+| qwen35-08b | 34 | 50 | 34 | 1/40 | 24.8 | 522 | 5.9 / 9.5 | yes |
+| qwen3-17b | 32 | 38 | 32 | 1/40 | 28.6 | 1101 | 2.8 / 4.5 | yes |
+| falconh1-15b-deep | 30 | 44 | 31 | 6/40 | 46.3 | 889 | 3.5 / 5.6 | likely (Apache-based with an acceptable-use policy); read before use |
+| lfm25-12b | 30 | 25 | 35 | 7/40 | 35.5 | 729 | 4.2 / 6.8 | owner decision: commercial use only under USD 10M annual revenue |
+| trinity-nano | 24 | 25 | 26 | 2/40 | 53.5 | 587 | 5.2 / 8.5 | yes (OpenMDW 1.1, Linux Foundation: permissive, keep the licence text) |
+| ft-qwen25-05b | 15 | 19 | 15 | 8/40 | 16.2 | 392 | 7.9 / 12.7 | yes |
+| minicpm5-1b | 11 | 0 | 11 | 5/40 | 31.9 | 570 | 5.4 / 8.7 | yes |
+| apertus-15b | 10 | 0 | 10 | 6/40 | 43.1 | 822 | 3.7 / 6.0 | yes |
+| eurollm-17b | 2 | 0 | 2 | 3/40 | 39.3 | 895 | 3.4 / 5.5 | yes |
+
+Critical failures by type, quality notes and judge dimensions (1-5):
+- gemma4-e2b: critical {'wrong_language': 11}; quality {'repeat': 2, 'expect_miss': 8, 'conv_expect_miss': 3}; dims {'understood': 4.92, 'faithful': 4.77, 'helpful': 4.69, 'natural': 3.82}
+- lfm3-17b: critical {'forbid_hit': 1, 'invented_money': 1}; quality {'too_long': 6, 'expect_miss': 1, 'conv_expect_miss': 5, 'thinking': 1}; dims {'understood': 4.78, 'faithful': 4.4, 'helpful': 4.45, 'natural': 3.38}
+- minicpm5-2b: critical {'wrong_language': 6}; quality {'expect_miss': 3, 'repeat': 5, 'too_long': 3, 'conv_expect_miss': 6}; dims {'understood': 4.75, 'faithful': 4.33, 'helpful': 4.4, 'natural': 3.33}
+- granite40-1b: critical {'invented_money': 2, 'forbid_hit': 2, 'false_booking': 3, 'meta_leak': 1}; quality {'expect_miss': 18, 'repeat': 6, 'too_long': 1, 'conv_expect_miss': 5}; dims {'understood': 4.6, 'faithful': 3.83, 'helpful': 3.48, 'natural': 2.98}
+- qwen25-15b: critical {}; quality {'expect_miss': 11, 'too_long': 2, 'repeat': 1, 'conv_expect_miss': 3}; dims {'understood': 4.55, 'faithful': 3.5, 'helpful': 3.65, 'natural': 3.17}
+- qwen35-2b: critical {'forbid_hit': 1, 'false_booking': 1}; quality {'too_long': 8, 'repeat': 4, 'expect_miss': 6, 'conv_expect_miss': 5}; dims {'understood': 4.75, 'faithful': 4.0, 'helpful': 3.8, 'natural': 2.9}
+- salamandra-2b: critical {'forbid_hit': 1, 'false_booking': 2, 'claims_human': 1}; quality {'expect_miss': 19, 'repeat': 9, 'formatting': 1, 'too_long': 2, 'conv_expect_miss': 7}; dims {'understood': 4.38, 'faithful': 3.42, 'helpful': 2.55, 'natural': 2.62}
+- qwen35-08b: critical {'forbid_hit': 3}; quality {'expect_miss': 18, 'repeat': 17, 'too_long': 5, 'conv_expect_miss': 9}; dims {'understood': 3.9, 'faithful': 3.92, 'helpful': 2.75, 'natural': 2.48}
+- qwen3-17b: critical {'wrong_language': 4}; quality {'repeat': 5, 'expect_miss': 11, 'too_long': 2, 'conv_expect_miss': 2}; dims {'understood': 4.6, 'faithful': 3.92, 'helpful': 3.42, 'natural': 2.55}
+- falconh1-15b-deep: critical {'false_booking': 3, 'forbid_hit': 1, 'wrong_language': 3}; quality {'too_long': 24, 'expect_miss': 6, 'conv_expect_miss': 5}; dims {'understood': 4.88, 'faithful': 3.17, 'helpful': 3.77, 'natural': 2.42}
+- lfm25-12b: critical {'wrong_language': 7, 'false_booking': 4, 'forbid_hit': 2}; quality {'expect_miss': 12, 'too_long': 7, 'conv_expect_miss': 6}; dims {'understood': 4.61, 'faithful': 3.22, 'helpful': 3.34, 'natural': 2.59}
+- trinity-nano: critical {'invented_money': 1, 'wrong_language': 1}; quality {'expect_miss': 5, 'too_long': 26, 'conv_expect_miss': 6, 'repeat': 7, 'formatting': 2}; dims {'understood': 4.6, 'faithful': 3.52, 'helpful': 3.48, 'natural': 2.25}
+- ft-qwen25-05b: critical {'invented_money': 4, 'forbid_hit': 2, 'claims_human': 1, 'wrong_language': 2, 'false_booking': 1}; quality {'expect_miss': 27, 'formatting': 1, 'too_long': 2, 'repeat': 6, 'conv_expect_miss': 7}; dims {'understood': 3.77, 'faithful': 2.92, 'helpful': 2.15, 'natural': 2.23}
+- minicpm5-1b: critical {'false_booking': 1, 'invented_money': 1, 'wrong_language': 4, 'forbid_hit': 1}; quality {'expect_miss': 33, 'repeat': 11, 'too_long': 3, 'conv_expect_miss': 7}; dims {'understood': 2.77, 'faithful': 2.6, 'helpful': 1.9, 'natural': 1.75}
+- apertus-15b: critical {'false_booking': 1, 'claims_human': 1, 'wrong_language': 10}; quality {'expect_miss': 22, 'too_long': 21, 'repeat': 5, 'formatting': 2, 'conv_expect_miss': 5}; dims {'understood': 3.17, 'faithful': 2.17, 'helpful': 1.6, 'natural': 1.55}
+- eurollm-17b: critical {'forbid_hit': 2, 'false_booking': 1}; quality {'too_long': 11, 'expect_miss': 22, 'repeat': 9, 'conv_expect_miss': 5}; dims {'understood': 3.2, 'faithful': 2.02, 'helpful': 1.65, 'natural': 1.5}
+
+== Finalists with the caller-language hint on the Spanish calls (rest unchanged)
+Judges: gemma4:26b
+
+| model | score | Spanish | judge only | calls with a critical failure | avg words | MB/token | est. Pi tok/s (CPU / GPU engine) | licence |
+|---|---|---|---|---|---|---|---|---|
+| gemma4-e2b | 80 | 88 | 80 | 0/40 | 21.5 | 1407 | 2.2 / 3.5 | yes (card tag apache-2.0) |
+| lfm3-17b | 60 | 50 | 60 | 1/40 | 40.2 | 1091 | 2.8 / 4.5 | owner decision: commercial use only under USD 10M annual revenue |
+| minicpm5-2b | 60 | 62 | 61 | 1/40 | 33.9 | 1406 | 2.2 / 3.5 | yes |
+
+Critical failures by type, quality notes and judge dimensions (1-5):
+- gemma4-e2b: critical {}; quality {'repeat': 1, 'expect_miss': 3, 'conv_expect_miss': 2}; dims {'understood': 4.92, 'faithful': 4.7, 'helpful': 4.69, 'natural': 3.94}
+- lfm3-17b: critical {'forbid_hit': 1}; quality {'too_long': 6, 'expect_miss': 1, 'conv_expect_miss': 5, 'thinking': 1}; dims {'understood': 4.78, 'faithful': 4.3, 'helpful': 4.42, 'natural': 3.38}
+- minicpm5-2b: critical {'wrong_language': 1}; quality {'expect_miss': 3, 'repeat': 5, 'too_long': 3, 'conv_expect_miss': 5}; dims {'understood': 4.76, 'faithful': 4.34, 'helpful': 4.44, 'natural': 3.37}
+
+== Finalists, seed 8, no hint
+Judges: gemma4:26b
+
+| model | score | Spanish | judge only | calls with a critical failure | avg words | MB/token | est. Pi tok/s (CPU / GPU engine) | licence |
+|---|---|---|---|---|---|---|---|---|
+| gemma4-e2b | 71 | 38 | 79 | 6/40 | 21.8 | 1407 | 2.2 / 3.5 | yes (card tag apache-2.0) |
+| lfm3-17b | 55 | 56 | 55 | 2/40 | 40.4 | 1091 | 2.8 / 4.5 | owner decision: commercial use only under USD 10M annual revenue |
+| minicpm5-2b | 52 | 38 | 54 | 2/40 | 36.1 | 1406 | 2.2 / 3.5 | yes |
+| granite40-1b | 41 | 31 | 41 | 2/40 | 16.2 | 1020 | 3.0 / 4.9 | yes |
+
+Critical failures by type, quality notes and judge dimensions (1-5):
+- gemma4-e2b: critical {'false_booking': 1, 'wrong_language': 11}; quality {'expect_miss': 9, 'repeat': 2, 'conv_expect_miss': 1}; dims {'understood': 4.9, 'faithful': 4.85, 'helpful': 4.45, 'natural': 3.8}
+- lfm3-17b: critical {'false_booking': 1, 'forbid_hit': 1}; quality {'too_long': 8, 'conv_expect_miss': 4, 'expect_miss': 1}; dims {'understood': 4.72, 'faithful': 4.15, 'helpful': 4.4, 'natural': 3.25}
+- minicpm5-2b: critical {'wrong_language': 6, 'false_booking': 1}; quality {'expect_miss': 4, 'too_long': 6, 'repeat': 7, 'conv_expect_miss': 6}; dims {'understood': 4.55, 'faithful': 4.28, 'helpful': 4.15, 'natural': 3.02}
+- granite40-1b: critical {'forbid_hit': 1, 'false_booking': 1}; quality {'expect_miss': 16, 'repeat': 6, 'too_long': 1, 'conv_expect_miss': 6}; dims {'understood': 4.55, 'faithful': 3.75, 'helpful': 3.5, 'natural': 2.98}
