@@ -39,6 +39,8 @@ same bench earlier gave llama TTFT p50 528-529 ms, decode 8.9 tok/s, but differe
 
 == 2. Fidelity: llama.cpp Q8_0 greedy answers replayed teacher-forced through both Q4_0 engines ==
 $ guard.sh python3 engine_bench.py fidelity $Q4 $Q8     (pure greedy)
+  reference answers: docs/evidence/s6-pigpt-refs-q8-pure.json
+  (sha256 fcf91d562f671996b34eac11a90170175163c5aaa9ef7cf0f126e6554669c0a1; the Q8_0 model's own answers, not vetted text)
 llama.cpp Q4_0  10/10  Do you guys build mobile apps too?
 llama.cpp Q4_0  22/28  Can you make my bakery show up on Google Maps?
 llama.cpp Q4_0  22/32  My nephew says websites are free now with AI, why pay you?

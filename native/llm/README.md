@@ -142,12 +142,21 @@ M=~/models/llm/ft/qwen25-05b-receptionist-diverse-s1-Q4_0.gguf
 
 Benchmarks and probes are built ad hoc (see each file's header): `tests/bench_gemm.c` (`s` sweeps token counts), `bench_attn.c`, `bench_swiglu.c`, and the `probe_*.c` files.
 
-On the live Pi, run lab jobs only through the call guard. `/var/tmp/llm/guard.sh` refuses to start during a call, kills the job if a call starts, and runs it niced:
+On the live Pi, run lab jobs only through the call guard. `lab/llm/guard.sh` (installed as `/var/tmp/llm/guard.sh`) refuses to start during a call, kills the job if a call starts, and runs it niced:
 
 ```sh
 /var/tmp/llm/guard.sh python3 lab/llm/engine_bench.py pigpt|llama $M      # speed
-/var/tmp/llm/guard.sh python3 lab/llm/engine_bench.py fidelity $M $M8      # Q8_0 = $M8
+/var/tmp/llm/guard.sh python3 lab/llm/engine_bench.py fidelity $M $M8      # Q8_0 = $M8; saves its answers to $REFS
+/var/tmp/llm/guard.sh python3 lab/llm/engine_bench.py forced docs/evidence/s6-pigpt-refs-q8-pure.json $M
+                                                                           # pigpt on the committed Q8_0 answers
+/var/tmp/llm/guard.sh python3 lab/llm/dist_llama.py $M                     # next-token distributions,
+/var/tmp/llm/guard.sh python3 lab/llm/dist_pigpt.py $M ./pigpt             #   llama.cpp vs pigpt
 ```
+
+Other tools:
+- `lab/llm/bos_check.py` checks that both engines see the same tokens (BOS handling).
+- `tools/make_corpus.py` collects the receptionist's own phrases for `pigpt --vocab-report`, which shows whether every token they use is inside the Latin-script lm_head.
+- `tests/probe_omp.c` measures the cost of an OpenMP parallel region.
 
 Watch `journalctl -k | grep "Resetting GPU"` around GPU experiments. Every engine and benchmark run after the fix in `1d204a5` logged 0 resets.
 
