@@ -95,6 +95,9 @@ FRUSTRATED = re.compile(r"\b(this is (so |just )?(ridiculous|useless|stupid|poin
 # A concrete question inside an angry turn still gets its answer; "I need somebody to fix it" does not count.
 CONCRETE_Q = re.compile(r"\b(how much|price|pricing|cost|web ?sites?|apps?|hours|open|where are you|located|address|"
                         r"book\w*|appointment|schedule)\b")
+FOREIGN_TAG = re.compile(r"[(\[]\s*(?:speaking|speaks)\s+(?:in\s+)?(?:a\s+)?(?:foreign(?:\s+language)?|spanish|non-english)[^)\]]*[)\]]", re.I)
+FOREIGN_SPEECH = ("Lo siento, por ahora solo puedo ayudarle en inglés, pero Alex le puede llamar. "
+                  "Sorry, I can only help in English right now, but Alex can call you back. ¿Su nombre, por favor? Your name?")
 CONTRACTION = re.compile(r"^[A-Za-z]+'(ve|re|ll|d|m|t|s)$", re.I)      # O'Neil stays a name
 REFERRED = re.compile(r"\b(said|told me|told us|asked me|recommended|referred|sent me)\b.*\bcall\b|\bto call (you|y'?all)\b")
 REFERRED_SPEECH = ("Glad they sent you! LexMakesIt builds websites, apps, and A I tools for local businesses. "
@@ -814,6 +817,14 @@ class Brain:
             self._msg.pop(s, None)
             self.dialogue._pending.pop(s, None)
             return Reply("Goodbye.", "hangup", speech=SPAM_SPEECH)
+        if FOREIGN_TAG.search(utterance) and not self._msg.get(s):
+            # The English-only ASR couldn't transcribe them ("(speaking foreign language)"): she can't follow
+            # Spanish this way, so a short apology in both languages and a callback (sim-call round 4 offered
+            # English booking times, then "Take your time").
+            r = self._start_message(s, caller_id, lead=FOREIGN_SPEECH,
+                                    body="Spanish-speaking caller (or another language): please call back in Spanish.")
+            self._last[s], self._last_speech[s], self._utter[s] = r.action, r.speech, low
+            return r
         fixed_name = self._name_correction(utterance, s, caller_id)
         if fixed_name is not None:
             self._last[s], self._last_speech[s] = fixed_name.action, fixed_name.speech
@@ -1985,7 +1996,12 @@ class Brain:
             return Reply(words, "message_followup", speech=words)
         if MESSAGE.search(low) or (last in ("unknown", "handoff", "spanish") and re.search(r"\bmessage\b", low)) \
                 or (last == "handoff" and AFFIRM.match(low)):
-            return self._start_message(session_id, caller_id, lead="Of course, I can take a message for Alex.")
+            # "Can you have Alex call me? It's kind of urgent, I'm opening a second location": the rest of the
+            # turn is the message (and its urgency); don't make them say it again (sim-call round 4).
+            rest = " ".join(x for x in re.split(r"(?<=[.!?])\s+", text.strip())
+                            if not MESSAGE.search(x.lower()) and not AFFIRM.match(x.lower())).strip()
+            body = rest if len(rest.split()) >= 4 else None
+            return self._start_message(session_id, caller_id, lead="Of course, I can take a message for Alex.", body=body)
         if ref and MOVE.search(low):
             self._moving[session_id] = True
             # "I've got something Monday, can we move it to Tuesday? same time": the new day is the one after
@@ -2028,7 +2044,9 @@ class Brain:
             self._last_speech[session_id] = None
             return self._handle("what times do you have", session_id, caller_id)
         st0 = self._calls.get(session_id)
-        if OWN_BUSINESS.search(low) and not pending and not (st0 and st0.offered):
+        if OWN_BUSINESS.search(low) and not pending and not (st0 and st0.offered) \
+                and not re.search(r"\b(how much|cost|costs|price|pricing|charge|run me)\b", low):
+            # "I run a nail salon, how much would a website cost?" asked the price: answer it (sim-call round 4).
             return Reply(PITCH, "pitch", speech=PITCH)
         stripped = LEAD_IN.sub("", low).strip()
         if stripped != low and len(stripped.split()) >= 3:

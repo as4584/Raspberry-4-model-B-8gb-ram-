@@ -15,7 +15,9 @@ stop)
     pg=$(ps -o pgid= -p "$pid" | tr -d " "); [ -n "$pg" ] && kill -- -"$pg" 2>/dev/null
   done
   sleep 2
-  for p in $(ps -eo pid,ni,args | awk '$2==19 && (/piper\/piper/ || /whisper-daemon/) {print $1}'); do kill "$p"; done
+  # Lab-priority leftovers: resident speech processes and spawned lab servers (multiprocessing children
+  # outlive a killed parent). The live service runs at nice -10/0, never 19.
+  for p in $(ps -eo pid,ni,args | awk '$2==19 && (/piper\/piper/ || /whisper-daemon/ || /pi-receptionist\/app\/.venv\/bin\/python -B -c from multiprocessing/) {print $1}'); do kill "$p"; done
   ps -eo ni,pcpu,args | awk '$1==19' | grep -E "simcall|piper|whisper" || echo "stopped, nothing left" ;;
 status)
   ps -eo pid,ni,pcpu,etime,args | grep -E "simcall|piper|whisper" | grep -v grep | cut -c1-120; cat /proc/loadavg ;;
