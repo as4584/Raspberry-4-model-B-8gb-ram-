@@ -20,7 +20,7 @@ from receptionist.dialogue import ANYTHING_ELSE, DEFAULT_HOURS, OPENERS, Dialogu
 from receptionist.profile import answer as profile_answer
 from receptionist.speech_format import spoken_time, spoken_when
 
-AFFIRM = re.compile(r"^(yes|yeah|yea|ya|yep|yup|yo|sure|correct|right|that'?s right|sounds? good|perfect|ok(ay)?|please do|"
+AFFIRM = re.compile(r"^(yes|yeah|yea|yay|yah|ya|yep|yup|yo|sure|correct|right|that'?s right|sounds? good|perfect|ok(ay)?|please do|"
                     r"uh[- ]?huh|mm[- ]?hm+|alright|all right|let'?s do (it|that)|go ahead|do it|book it|that works|works for me|"
                     r"fine|cool|bet|absolutely|definitely|of course|why not)\b")
 NEGATE = re.compile(r"^(no|nope|nah|never ?mind|cancel that|not really)\b")
@@ -95,6 +95,7 @@ FRUSTRATED = re.compile(r"\b(this is (so |just )?(ridiculous|useless|stupid|poin
 # A concrete question inside an angry turn still gets its answer; "I need somebody to fix it" does not count.
 CONCRETE_Q = re.compile(r"\b(how much|price|pricing|cost|web ?sites?|apps?|hours|open|where are you|located|address|"
                         r"book\w*|appointment|schedule)\b")
+CONTRACTION = re.compile(r"^[A-Za-z]+'(ve|re|ll|d|m|t|s)$", re.I)      # O'Neil stays a name
 REFERRED = re.compile(r"\b(said|told me|told us|asked me|recommended|referred|sent me)\b.*\bcall\b|\bto call (you|y'?all)\b")
 REFERRED_SPEECH = ("Glad they sent you! LexMakesIt builds websites, apps, and A I tools for local businesses. "
                    "What are you looking for help with?")
@@ -526,7 +527,7 @@ NOT_A_NAME = {"by", "bye", "girl", "bro", "man", "dude", "mornings", "morning", 
               "si", "sí", "bueno", "mira", "hola", "for", "about", "our", "we", "he", "she", "they", "calling", "here", "speaking",
               "can", "could", "would", "will", "do", "does", "did", "how", "what", "when", "where", "why", "who", "is", "are",
               "cancel", "move", "book", "thanks", "thank", "never", "i", "it", "that", "this", "just", "hold", "hang",
-              "hmm", "and", "but", "not", "sorry", "please", "great", "perfect", "alright", "cool", "good"}
+              "hmm", "and", "but", "not", "sorry", "please", "great", "perfect", "alright", "cool", "good", "there", "them"}
 
 
 def spoken_number(digits: str) -> str:
@@ -813,6 +814,10 @@ class Brain:
             self._msg.pop(s, None)
             self.dialogue._pending.pop(s, None)
             return Reply("Goodbye.", "hangup", speech=SPAM_SPEECH)
+        fixed_name = self._name_correction(utterance, s, caller_id)
+        if fixed_name is not None:
+            self._last[s], self._last_speech[s] = fixed_name.action, fixed_name.speech
+            return fixed_name
         if self._lang.get(s) == "es":
             # Spanish calls answer in Spanish; the English rephrasing below doesn't apply.
             return self._handle(utterance, session_id, caller_id)
@@ -1077,6 +1082,33 @@ class Brain:
         except Exception:
             pass                                  # a notifier problem never breaks the call
 
+    def _name_correction(self, utterance: str, s: str, caller_id: str | None) -> Reply | None:
+        """'Wait, it's Russo.' right after she said the name back (message saved, booking named)."""
+        fix2 = re.match(r"^\W*(?i:wait|actually|sorry|oh|no)\W+(?i:it'?s|it is|my (?:last |first )?name is|that'?s)\s+"
+                        r"([A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+)?)\W*$", utterance)
+        old = self._names.get(s)
+        if not old and fix2 and self._last_msg.get(s):
+            old = next((m["name"] for m in self.store.messages() if m["id"] == self._last_msg[s]), None)
+        if fix2 and old and self._last.get(s) in ("message_taken", "name_taken", "name_fixed", "booked", "rescheduled") \
+                and fix2.group(1).split()[0].lower() not in NOT_A_NAME and not CONTRACTION.match(fix2.group(1).split()[0]):
+            # "Wait, it's Russo." after "Got it, Frank Ruffer": a one-word fix replaces the closest part (round 2).
+            import difflib
+            new, parts = fix2.group(1).split(), old.split()
+            if len(new) == 1 and len(parts) > 1:
+                k = max(range(len(parts)), key=lambda i: difflib.SequenceMatcher(None, parts[i].lower(), new[0].lower()).ratio())
+                parts[k] = new[0]
+                name = " ".join(parts)
+            else:
+                name = " ".join(new)
+            self._names[s] = name
+            if self._last_msg.get(s):
+                self.store.set_message_name(self._last_msg[s], name)
+            if self._booked.get(s):
+                self.store.set_name(self._booked[s], name, caller_id)
+            words = f"Sorry about that! I've got {name} now. {ANYTHING_ELSE}"
+            return Reply(words, "name_fixed", speech=words)
+        return None
+
     def _acknowledge(self, r: Reply, low: str, s: str) -> Reply:
         """Feelings first: 'I'm drowning' got 'Nice! For a business like yours...'."""
         n = self._felt.get(s, 0)
@@ -1111,8 +1143,8 @@ class Brain:
             src = text[:m.start()]
         words = re.findall(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'-]*", src)
         dedup = [w for i, w in enumerate(words) if i == 0 or w.lower() != words[i - 1].lower()]
-        if not dedup or dedup[0].lower() in NOT_A_NAME:
-            return None
+        if not dedup or dedup[0].lower() in NOT_A_NAME or CONTRACTION.match(dedup[0]):
+            return None                       # "They've caused me" is a garble, not a name (sim-call round 2)
         name = [dedup[0]]
         if len(dedup) > 1 and len(dedup) <= 3 and dedup[1][0].isupper() and not dedup[1].isupper() \
                 and "'" not in dedup[1] and dedup[1].lower() not in NOT_A_NAME | {"my", "i", "and", "i'm"}:
@@ -1460,7 +1492,12 @@ class Brain:
             rest = (m.group(1) if m else spelled).strip(" .,!")
             if rest:
                 words_ = [w for w in re.findall(r"[A-Za-z][A-Za-z'-]*", rest)]
-                if 1 <= len(words_) <= 3 and words_[0].lower() not in NOT_A_NAME:
+                if step == "name_check" and not m and len(words_) == 1 and not flow.get("asked_yes"):
+                    # A garbled "yeah" ("Hence", "Yay") isn't a new name: ask (sim-call round 2 renamed him "Yay").
+                    self._msg[s] = {**flow, "asked_yes": True}
+                    words = f"Sorry, was that a yes? I have your name as {flow['name']}."
+                    return Reply(words, "confirm_again", speech=words)
+                if 1 <= len(words_) <= 3 and words_[0].lower() not in NOT_A_NAME and not CONTRACTION.match(words_[0]):
                     caps = [w[0].upper() + w[1:] for w in words_]
                     if step == "name_spell" and len(caps) == 1 and len(flow["name"].split()) > 1:
                         caps = flow["name"].split()[:1] + caps        # spelled the last name only
