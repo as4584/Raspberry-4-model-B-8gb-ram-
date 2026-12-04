@@ -30,3 +30,12 @@ def test_parse_keeps_valid_rows_and_drops_junk():
 
 def test_parse_survives_no_json():
     assert parse("I can't help with that.", "open", "book", banned=set()) == []
+
+
+def test_second_annotator_keeps_agreeing_rows_with_the_ordered_acts():
+    from lab.understand.audit import merge, parse_labels
+    row = {"text": "Yep, that's right. Thanks, bye!", "act": "affirm"}
+    assert merge(row, ["affirm", "goodbye"]) == {**row, "acts": ["affirm", "goodbye"]}
+    assert merge(row, ["goodbye"]) is None and merge(row, None) is None
+    assert parse_labels('[["affirm"], ["nonsense"], ["goodbye","affirm"]]', 3) == [["affirm"], None, ["goodbye", "affirm"]]
+    assert parse_labels('[["affirm"]]', 2) == [None, None]

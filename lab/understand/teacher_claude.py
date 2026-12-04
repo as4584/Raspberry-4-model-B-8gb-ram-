@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -101,11 +102,17 @@ def parse(out: str, context: str, act: str, banned: set[str]) -> list[dict]:
     return rows
 
 
-def ask_claude(text: str, model: str, timeout: int = 600) -> str:
+def ask_claude(text: str, model: str, timeout: int = 600, tries: int = 4) -> str:
+    """One headless call; an empty reply (throttled under load, seen at 8 parallel calls) is retried with backoff."""
     claude = "claude.cmd" if sys.platform == "win32" else "claude"
-    r = subprocess.run([claude, "-p", "--model", model, "--tools", "", "--no-session-persistence"],
-                       input=text, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
-    return r.stdout
+    for i in range(tries):
+        r = subprocess.run([claude, "-p", "--model", model, "--tools", "", "--no-session-persistence"],
+                           input=text, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+        if r.stdout.strip():
+            return r.stdout
+        print(f"empty reply (rc {r.returncode}): {(r.stderr or '').strip()[:200]}", file=sys.stderr, flush=True)
+        time.sleep(30 * 2 ** i)
+    return ""
 
 
 def eval_lines() -> set[str]:
@@ -121,10 +128,17 @@ def main() -> None:
     ap.add_argument("--model", default="sonnet")
     ap.add_argument("--first-seed", type=int, default=0)
     ap.add_argument("--out", default="lab/out/s1_text.jsonl")
+    ap.add_argument("--also-done", nargs="*", default=[], help="other outputs whose batches count as done")
     a = ap.parse_args()
     banned, lock = eval_lines(), threading.Lock()
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     work = [(c, act, a.first_seed + r) for r in range(a.rounds) for c, act in cells()]
+    done = set()                                       # resumable: skip (moment, act, seed) already written
+    for p in [a.out, *a.also_done]:
+        if Path(p).exists():
+            done |= {(r["asked"], r["act"], r.get("seed", 0)) for r in map(json.loads, open(p, encoding="utf-8"))}
+    work = [w for w in work if w not in done]
+    print(f"{len(work)} batches to do", flush=True)
 
     def one(job):
         c, act, seed = job

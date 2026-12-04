@@ -52,6 +52,18 @@ ASKED = {
 }
 
 
+def asked_from(action: str | None, speech: str | None) -> str:
+    """Like asked(), but reads her words where one action covers two questions."""
+    s = (speech or "").lower()
+    if "anything else" in s:
+        return "anything_else"
+    if "code" in s and "four digit" in s:
+        return "code"
+    if action is None:
+        return "open"
+    return asked(action)
+
+
 def asked(action: str | None) -> str:
     for k, acts in ASKED.items():
         if action in acts:

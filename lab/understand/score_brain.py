@@ -70,16 +70,38 @@ def _brain(db: str, intents):
                  profile=load_profile(str(ROOT / "deploy" / "business_profile.json")), on_message=lambda m: None)
 
 
-def run_row(row: dict, intents, workdir: str) -> list[str]:
+def _replay(row: dict, intents, workdir: str):
+    """Play the row's context; return the brain, the call number, her last reply (None if she hasn't
+    spoken since the greeting) and the heard line with the booking code filled in."""
     b = _brain(str(Path(workdir) / f"{row['id']}.sqlite"), intents)
-    call = 0
+    call, last = 0, None
     for t in row["context"]:
         if t == NEW_CALL:
-            call += 1
+            call, last = call + 1, None
         else:
-            b.handle(t, f"eval{call}", caller_id=CALLER)
+            last = b.handle(t, f"eval{call}", caller_id=CALLER)
     code = next((x["code"] for x in b.store.active()), "0000")
     heard = row["heard"].format(code=code, spaced=" ".join(code), words=" ".join(WORDS[int(c)] for c in code))
+    return b, call, last, heard
+
+
+def context_rows(rows: list[dict], intents=None) -> list[dict]:
+    """Eval rows as the Understander sees them: what she last asked, her words, and the heard line."""
+    from lab.understand.acts import asked_from
+    from lab.understand.teacher_claude import CONTEXTS
+    intents = intents or _intents()[0]
+    workdir = tempfile.mkdtemp(prefix="understand-ctx-")
+    out = []
+    for r in rows:
+        _, _, last, heard = _replay(r, intents, workdir)
+        action, speech = (last.action, last.speech) if last else (None, CONTEXTS["open"]["she_said"])
+        out.append({"id": r["id"], "source": r["source"], "asked": asked_from(action, speech), "she_said": speech,
+                    "heard": heard, "acts": [r["act"]], "slots": r.get("slots", {})})
+    return out
+
+
+def run_row(row: dict, intents, workdir: str) -> list[str]:
+    b, call, _, heard = _replay(row, intents, workdir)
     reply = b.handle(heard, f"eval{call}", caller_id=CALLER)
     active = b.store.active()
     name = next((x["name"] for x in active if x.get("name")), None) or b._names.get(f"eval{call}")

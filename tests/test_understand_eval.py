@@ -44,3 +44,19 @@ def test_score_replays_every_row_and_splits_tuned_from_fresh():
     assert set(rep["by_source"]) == {"simcall-replay", "fresh"}
     assert all(f["id"] for f in rep["failures"])
     assert 0 <= rep["pass_rate"] <= 1
+
+
+def test_asked_from_reads_her_words_when_one_action_covers_two_questions():
+    from lab.understand.acts import asked_from
+    assert asked_from("name_taken", "Thanks! I have your name as Dave. Did I get that right?") == "name_check"
+    assert asked_from("name_taken", "Great, thanks Dave! Is there anything else I can help with?") == "anything_else"
+    assert asked_from(None, None) == "open"
+
+
+def test_context_rows_carry_what_she_last_said():
+    from lab.understand.score_brain import context_rows
+    rows = context_rows([r for r in ROWS if r["id"] in ("cf01", "nc01", "op02")])
+    by = {r["id"]: r for r in rows}
+    assert by["cf01"]["asked"] == "confirm" and "book it" in by["cf01"]["she_said"].lower()
+    assert by["nc01"]["asked"] == "name_check"
+    assert by["op02"]["asked"] == "open" and by["op02"]["she_said"]
