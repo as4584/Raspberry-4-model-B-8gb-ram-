@@ -44,6 +44,7 @@ SLOTS = ("name", "day", "time", "digits")
 ASKED = {
     "confirm": ("confirm_required", "confirm_again"),
     "name": ("booked", "ask_name", "rescheduled"),
+    "name_check": ("name_taken", "name_fixed"),
     "number": ("ask_number", "read_back", "number_fixed"),
     "code": ("ask_code",),
     "message": ("ask_message", "message_detail"),
