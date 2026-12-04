@@ -822,6 +822,10 @@ class Brain:
             # Spanish calls answer in Spanish; the English rephrasing below doesn't apply.
             return self._handle(utterance, session_id, caller_id)
         utterance = collapse_repeats(utterance)
+        waiting_yes = s in self.dialogue._pending or (self._msg.get(s) or {}).get("step") == "name_check"
+        if waiting_yes and not AFFIRM.match(low):     # "uh huh" is already a yes
+            # "Um, yeah, book it" / "uh yes": the filler hides the yes (sim-call round 3).
+            utterance = re.sub(r"^\W*(?:(?:um+|uh+|uhm|erm?|hmm+|oh|well)\b\W*)+", "", utterance, flags=re.I) or utterance
         utterance = self._steer_low_effort(utterance, s, caller_id) or utterance
         st_ = self._calls.get(s)
         if (st_ and (st_.offered or st_.date)) or s in self.dialogue._pending:
@@ -838,7 +842,17 @@ class Brain:
         utterance = re.sub(r"\b(book|schedule|set up|get)( me)? (a|an) (demo|demonstration)\b", r"\1 a call", utterance, flags=re.I)
         low = " ".join(re.sub(r"[.!?,]+", " ", utterance.lower()).split())
         in_booking = self._last.get(s) in BOOKING_STEPS or s in self.dialogue._pending or bool(self._calls.get(s) and self._calls[s].offered)
+        held = self.dialogue._pending.get(s)
         r = self._handle(utterance, session_id, caller_id)
+        if held and r.action in ("unknown", "lost", "reply") and len(low.split()) <= 6 \
+                and not CONCRETE_Q.search(low) and not NEGATE.match(low) and not closing(low):
+            # A garbled "yes" ("in the main cham") while a time waits for one: ask again and keep the time,
+            # never drop it for the general offer (sim-call round 3 lost the booking and looped).
+            self.dialogue._pending[s] = held
+            words = f"Sorry, was that a yes for {spoken_when(held[1], self.tz)}?"
+            r = Reply("Confirm the booking?", "confirm_again", speech=words)
+            self._last[s], self._last_speech[s], self._utter[s] = r.action, r.speech, low
+            return r
         if r.action in ("faq", "knowledge") and REFERRED.search(low) and not re.search(r"\b(number|email|text|reach)\b", low) \
                 and profile_answer(self.profile, utterance)[0] == "contact":
             # "My friend said to call you guys": they're already calling; welcome them (sim-call round 1 read the number).
@@ -1011,6 +1025,8 @@ class Brain:
             if keep and keep[-1] not in ".!?":
                 keep += "."
             about = re.search(r"\b(tell me|know|learn|hear)\b.*\babout\b|\bmore about (the|your) (business|company)\b", low)
+            if about and "builds websites" in (self._last_speech.get(s) or ""):
+                about = None                      # she just said what LexMakesIt does; don't repeat it (round 3)
             lead = ""
             if re.search(r"\bweb ?sites?\b|\bsite\b", low) and not about:
                 lead = "I'd love to help with a website. They start at one thousand dollars, plus ten dollars a month. "
@@ -1512,6 +1528,12 @@ class Brain:
                 flow["step"] = "name_spell"
                 words = "Sorry about that. Could you spell it for me?"
                 return Reply(words, "ask_name", speech=words)
+            if step == "name_check" and not flow.get("asked_yes") and len(low.split()) <= 6 \
+                    and not QUESTION.search(low) and not CONCRETE_Q.search(low):
+                # A garbled "mm hm" ("And then make sure.") isn't moving on: ask once (sim-call round 3).
+                self._msg[s] = {**flow, "asked_yes": True}
+                words = f"Sorry, was that a yes? I have your name as {flow['name']}."
+                return Reply(words, "confirm_again", speech=words)
             self._msg.pop(s, None)
             return None                           # they moved on
         if step == "name":
