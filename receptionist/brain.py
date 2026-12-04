@@ -82,6 +82,15 @@ SPAM_SPEECH = "Thanks, but we're not interested. Please remove this number from 
 NOWHERE_SPEECH = ("I'm sorry, I'm having trouble understanding, so I'll let you go for now. "
                   "Please call back anytime. Goodbye.")
 UNPRODUCTIVE = {"repeat", "unknown", "lost", "ask_again", "confirm_again"}
+# Loop-breaker (market research 2026-12-03: getting stuck in loops is callers' top complaint about AI
+# receptionists). A frustrated caller is a person, never line noise: apologise and take a message.
+FRUSTRATED = re.compile(r"\b(this is (so |just )?(ridiculous|useless|stupid|pointless|a joke|crazy|insane)|"
+                        r"you('?re| are) (not listening|not helping|useless|not understanding)|"
+                        r"(you|u) (don'?t|do not|can'?t|cannot) (understand|get it|hear me|listen)|"
+                        r"why (can'?t|don'?t|won'?t) you (understand|listen|get it)|"
+                        r"(stupid|dumb|useless|annoying) (robot|machine|bot|computer|thing|system)|"
+                        r"forget (it|this)|i give up|waste of (my )?time|not what i (said|asked|meant))\b", re.I)
+LOOP_BREAK_SPEECH = "I'm so sorry, I'm not getting this right. Let me take a message, and Alex will call you back himself."
 PRODUCT_Q = re.compile(r"\b(answer|pick up|take|handle) ((my|our|the) )?(phone|phones|calls?)\b(?! (with|from) alex)|"
                        r"\b(receptionist|something|someone|one) like you\b|"
                        r"\bwhat('?s| does| do| can| would) (this thing|it|she|the receptionist|your receptionist|the robot)( even)? do\b|"
@@ -849,6 +858,20 @@ class Brain:
             self._real[s] = True
         if ON_TOPIC.search(low):
             self._real[s] = True                 # "w-website for my barbershop": a real caller, just hard to hear
+        frustrated = bool(FRUSTRATED.search(low))
+        if frustrated:
+            self._real[s] = True
+        if not self._booked.get(s) and not self._msg.get(s) and self._lang.get(s) != "es" and not closing(low) and (
+                (frustrated and not ON_TOPIC.search(low)        # "ridiculous... how much is a website?" gets the answer
+                 and (r.action in UNPRODUCTIVE | {"handoff", "goodbye", "hangup"}
+                      or (r.action == "reply" and not QUESTION.search(low))))
+                or (n >= 3 and self._real.get(s) and not ON_TOPIC.search(low))):  # a stutter that lands on "website" gets the answer
+            # Stuck (or the caller says so): the way out is Alex, not another offer or a hang-up.
+            self._nowhere[s] = 0
+            self.dialogue._pending.pop(s, None)
+            r = self._start_message(s, caller_id, lead=LOOP_BREAK_SPEECH)
+            self._last[s], self._last_speech[s], self._utter[s] = r.action, r.speech, low
+            return r
         if n >= 3 and not self._booked.get(s) and not self._msg.get(s) and not self._real.get(s):
             # Three turns in a row going nowhere (nonsense, silence, a broken line): let them go kindly.
             return Reply("Goodbye.", "hangup", speech=NOWHERE_SPEECH)
