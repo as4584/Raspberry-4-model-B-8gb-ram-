@@ -86,15 +86,23 @@ UNPRODUCTIVE = {"repeat", "unknown", "lost", "ask_again", "confirm_again"}
 # receptionists). A frustrated caller is a person, never line noise: apologise and take a message.
 FRUSTRATED = re.compile(r"\b(this is (so |just )?(ridiculous|useless|stupid|pointless|a joke|crazy|insane)|"
                         r"you('?re| are) (not listening|not helping|useless|not understanding)|"
+                        r"are you (even |actually |really )?(listening|hearing me)|"
+                        r"(i )?(don'?t|do not) want (a |another |your )?sales (call|pitch)|stop (trying to )?sell(ing)?|"
                         r"(you|u) (don'?t|do not|can'?t|cannot) (understand|get it|hear me|listen)|"
                         r"why (can'?t|don'?t|won'?t) you (understand|listen|get it)|"
                         r"(stupid|dumb|useless|annoying) (robot|machine|bot|computer|thing|system)|"
                         r"forget (it|this)|i give up|waste of (my )?time|not what i (said|asked|meant))\b", re.I)
+# A concrete question inside an angry turn still gets its answer; "I need somebody to fix it" does not count.
+CONCRETE_Q = re.compile(r"\b(how much|price|pricing|cost|web ?sites?|apps?|hours|open|where are you|located|address|"
+                        r"book\w*|appointment|schedule)\b")
+REFERRED = re.compile(r"\b(said|told me|told us|asked me|recommended|referred|sent me)\b.*\bcall\b|\bto call (you|y'?all)\b")
+REFERRED_SPEECH = ("Glad they sent you! LexMakesIt builds websites, apps, and A I tools for local businesses. "
+                   "What are you looking for help with?")
 LOOP_BREAK_SPEECH = "I'm so sorry, I'm not getting this right. Let me take a message, and Alex will call you back himself."
 # Call summary for the owner's alert: fixed labels for what she answered, never the caller's words.
 TOPIC_LABELS = {"price": "price", "services": "services", "location": "location", "parking": "parking",
                 "payment": "payment", "contact": "contact info", "get_started": "getting started",
-                "hours": "hours", "pitch": "the AI receptionist"}
+                "hours": "hours", "pitch": "services"}
 PRODUCT_Q = re.compile(r"\b(answer|pick up|take|handle) ((my|our|the) )?(phone|phones|calls?)\b(?! (with|from) alex)|"
                        r"\b(receptionist|something|someone|one) like you\b|"
                        r"\bwhat('?s| does| do| can| would) (this thing|it|she|the receptionist|your receptionist|the robot)( even)? do\b|"
@@ -826,7 +834,11 @@ class Brain:
         low = " ".join(re.sub(r"[.!?,]+", " ", utterance.lower()).split())
         in_booking = self._last.get(s) in BOOKING_STEPS or s in self.dialogue._pending or bool(self._calls.get(s) and self._calls[s].offered)
         r = self._handle(utterance, session_id, caller_id)
-        capability = bool(re.match(r"^(so |and |but |well )?(can|could|would|will|does|do) (it|she|this|that|the receptionist|your system|a receptionist|you guys) ", low)) \
+        if r.action in ("faq", "knowledge") and REFERRED.search(low) and not re.search(r"\b(number|email|text|reach)\b", low) \
+                and profile_answer(self.profile, utterance)[0] == "contact":
+            # "My friend said to call you guys": they're already calling; welcome them (sim-call round 1 read the number).
+            r = Reply(REFERRED_SPEECH, "reply", speech=REFERRED_SPEECH)
+        capability =bool(re.match(r"^(so |and |but |well )?(can|could|would|will|does|do) (it|she|this|that|the receptionist|your system|a receptionist|you guys) ", low)) \
             and not re.search(r"\b(for me|me in|me a|us in|us a)\b.*\b(tomorrow|today|monday|tuesday|wednesday|thursday|friday)\b", low)
         offered_call = any(w in (self._last_speech.get(s) or "") for w in ("free call", "book")) \
             and bool(AFFIRM.match(low) or re.search(r"\b(let'?s|go over|sounds good|sure)\b", low))
@@ -868,7 +880,7 @@ class Brain:
         if frustrated:
             self._real[s] = self._upset[s] = True
         if not self._booked.get(s) and not self._msg.get(s) and self._lang.get(s) != "es" and not closing(low) and (
-                (frustrated and not ON_TOPIC.search(low)        # "ridiculous... how much is a website?" gets the answer
+                (frustrated and not CONCRETE_Q.search(low)      # "ridiculous... how much is a website?" gets the answer
                  and (r.action in UNPRODUCTIVE | {"handoff", "goodbye", "hangup"}
                       or (r.action == "reply" and not QUESTION.search(low))))
                 or (n >= 3 and self._real.get(s) and not ON_TOPIC.search(low))):  # a stutter that lands on "website" gets the answer
@@ -907,6 +919,9 @@ class Brain:
         self._last[session_id] = last
         if r.action in ("booked", "rescheduled") and r.committed_id:
             self._booked[s] = r.committed_id
+            if s in self._names:
+                # A name given before the booking (or kept across a move) belongs on it (sim-call round 1).
+                self.store.set_name(r.committed_id, self._names[s], caller_id)
             self._alert_booking(s, r.action, r.committed_id, caller_id)
             self._calls[s] = _Call()
             self._moving.pop(s, None)
@@ -983,7 +998,11 @@ class Brain:
             for dead in (UNKNOWN_SPEECH, LOST_SPEECH, NOT_FOLLOW_SPEECH,
                          "I'm not sure on that one either, I'm sorry. Alex would know, though. Should I take a message for him, or book you a free call?"):
                 keep = keep.replace(dead, "")
-            keep = keep.strip()
+            # They just said what they need: "Alright. What can I help you with?" before the offer sounded like
+            # she wasn't listening (sim-call round 1). Drop it, and a bare opener left on its own.
+            keep = re.sub(r"\s*What can I help you with\?", "", keep).strip()
+            if len(keep.split()) <= 1:
+                keep = ""
             if keep and keep[-1] not in ".!?":
                 keep += "."
             about = re.search(r"\b(tell me|know|learn|hear)\b.*\babout\b|\bmore about (the|your) (business|company)\b", low)
@@ -1532,10 +1551,20 @@ class Brain:
                 self._callbacks[s] = flow["callback"]
                 return self._save_message(flow, s, caller_id, heard_back)
             flow["step"] = "body"
+            flow["read_number"] = bool(heard_back)        # the next turn may correct it
             self._callbacks[s] = flow["callback"]
             words = f"Got it, {heard_back}. And what would you like me to tell Alex?" if heard_back else \
                 "Got it. And what would you like me to tell Alex?"
             return Reply(words, "ask_message", speech=words)
+        if flow.pop("read_number", False) and flow.get("callback"):
+            fixed = self._number_fix(flow["callback"], text, low)
+            if fixed:
+                # "No, zero one four two" right after the read-back fixes the number; it is not the message
+                # (sim-call round 1 saved "No 0142 42" as the message and kept the wrong number: a lost lead).
+                flow["callback"] = self._callbacks[s] = fixed
+                flow["read_number"] = True
+                words = f"Sorry about that. I have {spoken_number(fixed)}. And what would you like me to tell Alex?"
+                return Reply(words, "ask_message", speech=words)
         if READBACK.search(low):
             r = self._read_back(s, caller_id)     # still taking the message: ask for it after
             words = r.speech.replace("Is that right?", "And what would you like me to tell Alex?")
@@ -1550,6 +1579,30 @@ class Brain:
             return None
         flow["body"] = text.strip()
         return self._save_message(flow, s, caller_id)
+
+    @staticmethod
+    def _number_fix(old: str, text: str, low: str) -> str | None:
+        """The corrected callback number when this turn is a correction of the one just read back, else None.
+        Four digits replace the last four, seven the last seven, a full number replaces it."""
+        groups = re.findall(r"\d+", text) or ([spoken_digits(text)] if spoken_digits(text) else [])
+        if not groups:
+            return None
+        rest = re.sub(r"[\d\W_]+", " ", low).split()
+        filler = {"no", "nope", "nah", "not", "it's", "its", "it", "is", "actually", "sorry", "wait", "the", "last",
+                  "four", "digits", "number", "oh", "zero", "one", "two", "three", "five", "six", "seven", "eight",
+                  "nine", "ends", "in", "with", "i", "said", "that's", "wrong", "my", "cell"}
+        if len([w for w in rest if w not in filler]) > 2:
+            return None                       # words around the digits: that's a message, not a correction
+        for g in groups:
+            if len(g) == 10 or (len(g) == 11 and g[0] == "1"):
+                return g[-10:]
+        for g in groups:
+            if len(g) == 7 and len(old) >= 10:
+                return old[:-7] + g
+        for g in groups:
+            if len(g) == 4 and len(old) >= 10:
+                return old[:-4] + g
+        return None
 
     def _read_back(self, s: str, caller_id: str | None) -> Reply:
         """'Read my number back' / 'what's my booking code?': say what we have, slowly."""
@@ -1876,6 +1929,18 @@ class Brain:
             return self._start_message(session_id, caller_id, lead="Of course, I can take a message for Alex.")
         if ref and MOVE.search(low):
             self._moving[session_id] = True
+            # "I've got something Monday, can we move it to Tuesday? same time": the new day is the one after
+            # "to", and "same time" is the booked time (sim-call round 1 offered Monday again).
+            m = re.search(r"\b(?:move|change|switch|push|bump|reschedule)\b[^.!?]*?\bto\s+(.+)$", text, re.I | re.S)
+            if m and parse_when(m.group(1), self.clock()).date:
+                tail = m.group(1)
+                if re.search(r"\bsame time\b", text, re.I) and not parse_when(tail, self.clock()).time:
+                    row = next((x for x in self.store.active() if x["id"] == ref), None)
+                    if row:
+                        at = datetime.fromisoformat(row["starts"]).astimezone(self.tz)
+                        tail = re.sub(r"\bsame time\b", "", tail, flags=re.I) + f" at {at.hour % 12 or 12}:{at:%M %p}"
+                text = " ".join(re.sub(r"[?!]", " ", tail).split())
+                low = " ".join(re.sub(r"[.!?,]+", " ", text.lower()).split())
         if NO_BOOK.search(low) and (pending or st.offered or st.date):
             # "I just wanted to know the price first": stop offering times and answer.
             st = self._calls[session_id] = _Call()
@@ -1925,7 +1990,10 @@ class Brain:
             said_nm = SAID_NAME.search(utterance)
             nm = (self._name_from(said_nm.group(0)) if said_nm else None) or (self._lead_name(utterance) if utterance[:1].isupper() else None)
             if not nm and said_nm and len(said_nm.group(1).split()) <= 2 and said_nm.group(1).split() \
-                    and said_nm.group(1).split()[0].lower() not in NOT_A_NAME:
+                    and said_nm.group(1).split()[0].lower() not in NOT_A_NAME \
+                    and not re.match(r"i'?m\b|i am\b", said_nm.group(0), re.I):
+                # "it's mike" -> Mike; but "I'm high" / "I'm your bookhead" are a garbled "um, yeah": after
+                # "I'm", only a word the ASR capitalised is a name (sim-call round 1).
                 nm = " ".join(w.capitalize() for w in said_nm.group(1).split())      # "it's mike"
             if nm and nm.split()[0].lower() not in NOT_A_NAME and not any(vars(parse_when(text, self.clock())).values()):
                 self._names[session_id] = nm         # "Mike Kowalski" before the yes: keep it, ask again kindly
@@ -1949,6 +2017,11 @@ class Brain:
             return Reply("I'm doing well, thanks for asking! How can I help you today?", "small_talk",
                          speech="Okay. I'm doing well, thanks for asking! How can I help you today?")
         now = self.clock()
+        if st.offered and last == "ask_again_time" and AFFIRM.match(low) and not parse_when(text, now).time \
+                and not re.search(r"\b(whatever|any ?time|anything|either|first one|soonest|earliest|you pick|doesn'?t matter)\b", low):
+            # "Sorry, which time was that?" -> "Yes, please.": not an answer; name the times again (sim-call round 1).
+            words = f"Sure. Which time works best for you: {self._list(st.offered)}?"
+            return Reply(words, "ask_which", speech=words)
         if st.offered and (AFFIRM.match(low) or re.search(r"\b(whatever|any ?time|anything|either|first one|soonest|earliest|you pick|doesn'?t matter)\b", low)) \
                 and not parse_when(text, now).time:
             # The easiest path for any caller: a plain "yeah" takes the soonest time, pending one more yes.
