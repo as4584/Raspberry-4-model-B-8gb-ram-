@@ -74,3 +74,9 @@ or garbles taken as names, a pending booking dropped on a garbled yes, wrong day
 and **cancel-by-code, broken on the live code too** (the code alone got "didn't catch that").
 Known limits: unusual names and spelled letters don't survive whisper base.en; Spanish needs the multilingual
 model (owner decision); `/twilio/media` still runs the old rule dialogue (not the live path).
+**Understander plan, S0 (2026-12-04, branch `feat/understander`, NOT deployed, no gates changed):** the owner
+approved moving caller understanding from regex rules to a context-aware model (Tier 0 code guards, Tier 1
+student encoder trained on Claude-labelled phone-audio data, Tier 2 Gemma for rare hard turns with a "let me
+think" pause). The S0 yardstick is `lab/understand/` (26 acts, 72 eval rows, a brain scorer). Live brain + model
+on the Pi: 81.9% overall, 95% on the sim-call lines it was fixed on, **76% on fresh wordings**, with names
+accounting for most of the misses. Details: `docs/models/understander_s0_baseline.md`.
