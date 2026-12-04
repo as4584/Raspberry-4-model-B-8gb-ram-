@@ -52,3 +52,15 @@ User explicitly requested one machine to discover tiny Pi models and build **com
 The owner added a new “Pi 4 Voice Testing — Zero-API-Key Research Policy” under Google Doc `models + testing`. This is now **assigned to Laptop 2 Ramona**, alongside R0–R5 tiny-model/data research. Canonical sprint spec: `docs/STREAMDOUBLE_TEST_PLAN.md`. Current status: **V0 NOT STARTED; V1–V5 BLOCKED by their listed dependencies; V6 BLOCKED until Twilio credentials**. The tool itself has been verified as a published Python package (StreamDouble 0.2.0), but it has NOT been installed or tested in this project or on Pi.
 Recommended next action for Ramona is **V0 compatibility smoke** on Laptop 2 and brief R0 model-source audit while Alex performs **S1 Pi + Tailscale**. V1 deterministic simulator runs can follow without hardware; V2 needs S1 PASS; V3 requires fully audible local ASR/LLM/TTS (S3/S4); V4 S5; V5 S6; V6 S7. Target **p95 < 1000 ms from end of caller speech to first useful audible response**, not simulator's raw first-audio packet metric. Only Pi physical runs can qualify.
 No paid AI API keys, test logs local, frontier coding agent reports ~1000 tokens, no agent per-call inference/judging. StreamDouble repeated runs are sequential; true two-caller integration uses a separate independent concurrent WS harness.
+
+## Lab note — market-research gaps, branch `feat/receptionist-gaps` (2026-12-03, NOT deployed, no gate changed)
+Three features leading AI receptionists sell that we lacked, built test-first (full suite 1283 passed, Windows venv):
+1. **Loop-breaker** (`28e3ae3`): frustrated callers ("you're not listening", "stupid robot", "forget it") or a real
+   caller misunderstood three times get an apology and a message for Alex, never a hang-up. Before: three misses then
+   "Why can't you understand me?" was hung up on as line noise.
+2. **Call summary in alerts** (`c109ac7`): alerts add `kind`, `when`, `summary` built from fixed topic labels + outcome,
+   never the caller's words; bookings now alert too. Needs `NOTIFY_URL` set to be seen (owner choice).
+3. **Calendar feed** (`f9b18a5`): `GET /calendar.ics?token=` (iCalendar) for the owner's phone calendar. Off unless
+   `CALENDAR_TOKEN` (>= 24 chars, Doppler) is set. The server binds 127.0.0.1, so the phone needs a path in -
+   e.g. Tailscale on the phone + `tailscale serve` (tailnet only, no public ingress). Owner decides; not configured.
+Not yet: Pi on-device check of these turns, owner review, deploy. Deploy needs the owner's explicit go-ahead.
