@@ -19,14 +19,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from lab.understand.acts import ACTS, SLOTS
+from lab.understand.acts import ACTS, OPEN_SPEECH, SLOTS
 
 ROOT = Path(__file__).resolve().parents[2]
 
 ANYWHERE = ["want_human", "frustrated", "goodbye", "unclear", "off_topic", "emergency", "injection", "foreign",
             "ask_price", "ask_hours"]
 CONTEXTS = {
-    "open": {"she_said": "Thanks for calling LexMakesIt, this is the AI receptionist. How can I help you today?",
+    "open": {"she_said": OPEN_SPEECH,
              "acts": ["book", "availability", "move", "cancel", "ask_price", "ask_hours", "ask_services", "off_topic",
                       "want_human", "leave_message", "referred", "small_talk", "emergency", "injection", "foreign",
                       "goodbye", "unclear", "frustrated"]},

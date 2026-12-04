@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -19,6 +20,9 @@ from receptionist.booking import BookingStore
 from receptionist.dialogue import ANYTHING_ELSE, DEFAULT_HOURS, OPENERS, Dialogue, Reply
 from receptionist.profile import answer as profile_answer
 from receptionist.speech_format import spoken_time, spoken_when
+from receptionist.understander import OPEN_SPEECH, asked_from
+
+log = logging.getLogger(__name__)
 
 AFFIRM = re.compile(r"^(yes|yeah|yea|yay|yah|ya|yep|yup|yo|sure|correct|right|that'?s right|sounds? good|perfect|ok(ay)?|please do|"
                     r"uh[- ]?huh|mm[- ]?hm+|alright|all right|let'?s do (it|that)|go ahead|do it|book it|that works|works for me|"
@@ -686,8 +690,10 @@ class _Call:
 class Brain:
     def __init__(self, store: BookingStore, intents, timezone_name: str = "America/New_York",
                  hours=None, profile: dict | None = None, require_caller_id: bool = False, clock=None, knowledge=None,
-                 seed: int | None = None, on_message=None):
+                 seed: int | None = None, on_message=None, understander=None):
         self.store, self.intents = store, intents
+        self.understander = understander          # plan S3: shadow only - logged, not yet acted on
+        self.understood: dict = {}                # session -> last Understanding
         self.tz = ZoneInfo(timezone_name)
         self.profile = profile or {}
         self.hours = hours if hours is not None else (self.profile.get('hours_parsed') or DEFAULT_HOURS)
@@ -812,6 +818,29 @@ class Brain:
 
     # ---- the conversation ----------------------------------------------------------
     def handle(self, utterance: str, session_id: str, caller_id: str | None = None) -> Reply:
+        u, asked = self._understand(utterance, session_id)
+        r = self._turn(utterance, session_id, caller_id)
+        if u is not None:
+            # Labels only: the caller's words and slot values never reach the log.
+            log.info("understander asked=%s acts=%s slots=%s brain=%s", asked,
+                     ",".join(f"{a}:{p:.2f}" for a, p in u.acts), ",".join(sorted(u.slots)), r.action)
+        return r
+
+    def _understand(self, utterance: str, s: str):
+        """Shadow (plan S3): what the Understander makes of this turn, given what she last asked."""
+        if self.understander is None:
+            return None, None
+        speech = self._last_speech.get(s)
+        asked = asked_from(self._last.get(s), speech)
+        try:
+            u = self.understander.understand(asked, speech or OPEN_SPEECH, utterance)
+        except Exception:
+            log.warning("understander failed", exc_info=True)
+            return None, asked
+        self.understood[s] = u
+        return u, asked
+
+    def _turn(self, utterance: str, session_id: str, caller_id: str | None = None) -> Reply:
         s, low = session_id, " ".join(re.sub(r"[.!?,]+", " ", utterance.lower()).split())
         if ROBOCALL.search(utterance):
             # A recorded sales script: end it before it burns minutes or lands on the calendar.

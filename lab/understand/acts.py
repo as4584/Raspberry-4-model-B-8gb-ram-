@@ -40,32 +40,5 @@ ACTS = {
 
 SLOTS = ("name", "day", "time", "digits")
 
-# What she last asked, as the context the Understander sees (brain actions grouped by the question).
-ASKED = {
-    "confirm": ("confirm_required", "confirm_again"),
-    "name": ("booked", "ask_name", "rescheduled"),
-    "name_check": ("name_taken", "name_fixed"),
-    "number": ("ask_number", "read_back", "number_fixed"),
-    "code": ("ask_code",),
-    "message": ("ask_message", "message_detail"),
-    "which_time": ("offer_slots", "ask_again", "ask_which", "ask_day", "no_slots"),
-}
-
-
-def asked_from(action: str | None, speech: str | None) -> str:
-    """Like asked(), but reads her words where one action covers two questions."""
-    s = (speech or "").lower()
-    if "anything else" in s:
-        return "anything_else"
-    if "code" in s and "four digit" in s:
-        return "code"
-    if action is None:
-        return "open"
-    return asked(action)
-
-
-def asked(action: str | None) -> str:
-    for k, acts in ASKED.items():
-        if action in acts:
-            return k
-    return "open"
+# What she last asked lives with the runtime (the live brain needs it too).
+from receptionist.understander import ASKED, OPEN_SPEECH, asked, asked_from  # noqa: E402,F401
