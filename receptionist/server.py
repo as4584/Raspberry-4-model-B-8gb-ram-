@@ -23,6 +23,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPExcept
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from receptionist import health
+from receptionist import calendar_feed
 from receptionist.booking import BookingStore
 from receptionist.dialogue import Dialogue, OPENERS
 from receptionist.telephony import CALLER_RE, MAX_UTTERANCE_BYTES, CallEngine, caller_number, review_key, split_sentences  # noqa: F401
@@ -227,6 +228,13 @@ def create_app(settings:Settings|None=None, asr_factory:Callable[[],object]|None
 
     @app.get('/healthz')
     def healthz():return {'status':'ok','voice_backend':os.getenv('VOICE_BACKEND','mock'),'asr':asr_kind,'tts':tts_kind,'brain':brain_kind,'vad':app.state.vad_kind}
+
+    @app.get('/calendar.ics')
+    def calendar(token:str|None=None):
+        # The owner's phone subscribes to this; off without a long CALENDAR_TOKEN, and any wrong token is a 404.
+        if not calendar_feed.token_ok(os.environ.get('CALENDAR_TOKEN'),token):raise HTTPException(404)
+        feed=calendar_feed.ics(store.active(),business=(profile or {}).get('name') or 'Receptionist')
+        return Response(feed,media_type='text/calendar; charset=utf-8',headers={'Cache-Control':'no-store'})
 
     @app.get('/readyz')
     def readyz():
