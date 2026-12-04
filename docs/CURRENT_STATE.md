@@ -64,3 +64,13 @@ Three features leading AI receptionists sell that we lacked, built test-first (f
    `CALENDAR_TOKEN` (>= 24 chars, Doppler) is set. The server binds 127.0.0.1, so the phone needs a path in -
    e.g. Tailscale on the phone + `tailscale serve` (tailnet only, no public ingress). Owner decides; not configured.
 Not yet: Pi on-device check of these turns, owner review, deploy. Deploy needs the owner's explicit go-ahead.
+**Simulated calls (2026-12-03, same branch, NOT deployed):** `lab/simcall/` lets Claude (or a local model) call a
+LAB receptionist on the Pi over the real voice path (Piper caller voices, phone audio, `/asterisk/media`, her real
+whisper + brain + booking store; throwaway DB, test number only, under guard.sh). 15 calls in 5 rounds, every
+failure turned into a test from what her ASR actually heard (`tests/test_simcall_round1..5.py`, 47 tests); full
+suite 1330 passed. Every tool call worked in every call (bookings, moves, cancels, messages, calendar feed,
+alerts; 0 server errors). Fixed conversation failures incl. a wrong callback number saved (lost lead), names lost
+or garbles taken as names, a pending booking dropped on a garbled yes, wrong day on a move, price unanswered,
+and **cancel-by-code, broken on the live code too** (the code alone got "didn't catch that").
+Known limits: unusual names and spelled letters don't survive whisper base.en; Spanish needs the multilingual
+model (owner decision); `/twilio/media` still runs the old rule dialogue (not the live path).
