@@ -722,6 +722,7 @@ class Brain:
         self._last_msg: dict[str, int] = {}      # number given for a callback (read back on request)          # the caller's previous words (a repeat vs a new question)
         self._topics: dict[str, list[str]] = {}   # labels of what she answered this call (for the summary)
         self._upset: dict[str, bool] = {}          # the caller got frustrated this call (for the summary)
+        self._code_tries: dict[str, int] = {}      # booking codes not found this call (ask once more, then a message)
         import random as _random
         self._rng = _random.Random(seed)
 
@@ -825,6 +826,11 @@ class Brain:
                                     body="Spanish-speaking caller (or another language): please call back in Spanish.")
             self._last[s], self._last_speech[s], self._utter[s] = r.action, r.speech, low
             return r
+        if self._last.get(s) == "ask_code" and self._lang.get(s) != "es":
+            r = self._cancel_with_code(utterance, s, caller_id)
+            if r is not None:
+                self._last[s], self._last_speech[s], self._utter[s] = r.action, r.speech, low
+                return r
         fixed_name = self._name_correction(utterance, s, caller_id)
         if fixed_name is not None:
             self._last[s], self._last_speech[s] = fixed_name.action, fixed_name.speech
@@ -1108,6 +1114,38 @@ class Brain:
                                                       + f" a free call with Alex{' for ' + label if label else ''}.")})
         except Exception:
             pass                                  # a notifier problem never breaks the call
+
+    def _cancel_with_code(self, utterance: str, s: str, caller_id: str | None) -> Reply | None:
+        """The answer to "What's your four digit booking code?". Before this, the code alone ("4831") had no
+        cancel word in it and got "didn't catch that", so nobody could cancel (sim-call round 5; live too)."""
+        digits = re.sub(r"\D", "", utterance) or spoken_digits(utterance)
+        if not digits:
+            return None                           # they said something else; handle it normally
+        if len(digits) != 4:
+            words = "Sorry, I need the four digit booking code. Could you say it one more time?"
+            return Reply(words, "ask_code", speech=words)
+        r = self.dialogue.handle(f"cancel {digits}", s, caller_id=caller_id)
+        if r.action == "cancelled":
+            self._booked.pop(s, None)
+            if self.on_message:
+                try:
+                    self.on_message({"name": self._names.get(s), "callback": caller_id, "urgent": False,
+                                     "language": "en", "kind": "cancellation",
+                                     "summary": self._summary(s, f"Cancelled their booking (code {digits}).")})
+                except Exception:
+                    pass                          # a notifier problem never breaks the call
+            words = f"Okay, that booking is cancelled. If you'd like a new time, I can set that up. {ANYTHING_ELSE}"
+            return Reply(r.text, "cancelled", speech=words)
+        tries = self._code_tries[s] = self._code_tries.get(s, 0) + (r.action == "not_found")
+        if r.action == "not_found" and tries < 2:
+            words = ("Hmm, I couldn't find a booking with that code for the number you're calling from. "
+                     "Could you check the code and say it again?")
+            return Reply(r.text, "ask_code", speech=words)
+        words = r.speech or r.text
+        if r.action == "not_found":
+            words = ("I still couldn't find it, I'm sorry. I can take a message and have Alex sort it out. "
+                     "Would that help?")
+        return Reply(r.text, r.action, speech=words)
 
     def _name_correction(self, utterance: str, s: str, caller_id: str | None) -> Reply | None:
         """'Wait, it's Russo.' right after she said the name back (message saved, booking named)."""
