@@ -91,6 +91,10 @@ FRUSTRATED = re.compile(r"\b(this is (so |just )?(ridiculous|useless|stupid|poin
                         r"(stupid|dumb|useless|annoying) (robot|machine|bot|computer|thing|system)|"
                         r"forget (it|this)|i give up|waste of (my )?time|not what i (said|asked|meant))\b", re.I)
 LOOP_BREAK_SPEECH = "I'm so sorry, I'm not getting this right. Let me take a message, and Alex will call you back himself."
+# Call summary for the owner's alert: fixed labels for what she answered, never the caller's words.
+TOPIC_LABELS = {"price": "price", "services": "services", "location": "location", "parking": "parking",
+                "payment": "payment", "contact": "contact info", "get_started": "getting started",
+                "hours": "hours", "pitch": "the AI receptionist"}
 PRODUCT_Q = re.compile(r"\b(answer|pick up|take|handle) ((my|our|the) )?(phone|phones|calls?)\b(?! (with|from) alex)|"
                        r"\b(receptionist|something|someone|one) like you\b|"
                        r"\bwhat('?s| does| do| can| would) (this thing|it|she|the receptionist|your receptionist|the robot)( even)? do\b|"
@@ -704,6 +708,8 @@ class Brain:
         self._real: dict[str, bool] = {}           # the caller has said something real this call         # turns in a row that went nowhere
         self._given: dict[str, dict[str, str]] = {}   # answer text -> the question it first answered
         self._last_msg: dict[str, int] = {}      # number given for a callback (read back on request)          # the caller's previous words (a repeat vs a new question)
+        self._topics: dict[str, list[str]] = {}   # labels of what she answered this call (for the summary)
+        self._upset: dict[str, bool] = {}          # the caller got frustrated this call (for the summary)
         import random as _random
         self._rng = _random.Random(seed)
 
@@ -860,7 +866,7 @@ class Brain:
             self._real[s] = True                 # "w-website for my barbershop": a real caller, just hard to hear
         frustrated = bool(FRUSTRATED.search(low))
         if frustrated:
-            self._real[s] = True
+            self._real[s] = self._upset[s] = True
         if not self._booked.get(s) and not self._msg.get(s) and self._lang.get(s) != "es" and not closing(low) and (
                 (frustrated and not ON_TOPIC.search(low)        # "ridiculous... how much is a website?" gets the answer
                  and (r.action in UNPRODUCTIVE | {"handoff", "goodbye", "hangup"}
@@ -901,6 +907,7 @@ class Brain:
         self._last[session_id] = last
         if r.action in ("booked", "rescheduled") and r.committed_id:
             self._booked[s] = r.committed_id
+            self._alert_booking(s, r.action, r.committed_id, caller_id)
             self._calls[s] = _Call()
             self._moving.pop(s, None)
             if r.action == "booked" and closing(low):
@@ -1014,11 +1021,42 @@ class Brain:
                 else:
                     offer = " Would you like me to book you a free call with Alex, or take your name and number so he can follow up?"
                 r = Reply(r.text, r.action, r.committed_id, speech=r.speech + offer)
+        if r.action in ("faq", "knowledge", "pitch"):
+            topic = "pitch" if r.action == "pitch" else (profile_answer(self.profile, utterance)[0]
+                                                        or ("hours" if "hours" in (r.text or "").lower() else None))
+            label = TOPIC_LABELS.get(topic or "", "a general question")
+            if label not in self._topics.setdefault(s, []):
+                self._topics[s].append(label)
         if r.action not in ("filler", "presence", "repeat", "repeat_back") and r.speech:
             self._last_real[s] = r.speech
         self._last_speech[session_id] = r.speech
         self._utter[s] = low
         return r
+
+    def _summary(self, s: str, outcome: str) -> str:
+        """One line for the owner: what she answered, the caller's mood, how it ended. Never their words."""
+        topics = self._topics.get(s) or []
+        parts = []
+        if topics:
+            parts.append("Asked about " + (topics[0] if len(topics) == 1 else ", ".join(topics[:-1]) + " and " + topics[-1]) + ".")
+        if self._upset.get(s):
+            parts.append("Caller was frustrated with the receptionist.")
+        parts.append(outcome)
+        return " ".join(parts)
+
+    def _alert_booking(self, s: str, action: str, ref: str, caller_id: str | None) -> None:
+        if not self.on_message:
+            return
+        try:
+            row = next((x for x in self.store.active() if x["id"] == ref), None)
+            when = datetime.fromisoformat(row["starts"]).astimezone(self.tz) if row else None
+            label = f"{when:%a %b} {when.day}, {when.hour % 12 or 12}:{when:%M %p}" if when else None
+            self.on_message({"name": self._names.get(s), "callback": caller_id, "urgent": False,
+                             "language": self._lang.get(s, "en"), "kind": "booking", "when": label,
+                             "summary": self._summary(s, ("Booked" if action == "booked" else "Moved their booking to")
+                                                      + f" a free call with Alex{' for ' + label if label else ''}.")})
+        except Exception:
+            pass                                  # a notifier problem never breaks the call
 
     def _acknowledge(self, r: Reply, low: str, s: str) -> Reply:
         """Feelings first: 'I'm drowning' got 'Nice! For a business like yours...'."""
@@ -1182,7 +1220,8 @@ class Brain:
                 try:
                     self.on_message({"name": m.get("name"), "callback": m.get("callback") or caller_id,
                                      "urgent": bool(re.search(r"\burgent|emergencia|urgente|ya mismo\b", body.lower())),
-                                     "language": "es"})
+                                     "language": "es", "kind": "message",
+                                     "summary": self._summary(s, "Spanish-speaking caller left a message for a callback.")})
                 except Exception:
                     pass
             m["saved"] = True
@@ -1545,8 +1584,10 @@ class Brain:
             self.store.mark_message(self._last_msg[s], "urgent")
         if self.on_message:
             try:
+                urgent = bool(URGENT.search(flow["body"].lower()))
                 self.on_message({"name": flow.get("name"), "callback": flow.get("callback"),
-                                 "urgent": bool(URGENT.search(flow["body"].lower())), "language": "en"})
+                                 "urgent": urgent, "language": "en", "kind": "message",
+                                 "summary": self._summary(s, f"Left {'an urgent' if urgent else 'a'} message for a callback.")})
             except Exception:
                 pass                              # a notifier problem never breaks the call
         at = f" at {heard_back}" if heard_back else ""
