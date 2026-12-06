@@ -85,13 +85,18 @@ def _understander():
 def _replay(row: dict, intents, workdir: str):
     """Play the row's context; return the brain, the call number, her last reply (None if she hasn't
     spoken since the greeting) and the heard line with the booking code filled in."""
+    from receptionist.brain import REASK
+    from receptionist.understander import OPEN_SPEECH, asked_from
     b = _brain(str(Path(workdir) / f"{row['id']}.sqlite"), intents)
-    call, last = 0, None
+    call, last, waiting = 0, None, "open"
     for t in row["context"]:
         if t == NEW_CALL:
-            call, last = call + 1, None
+            call, last, waiting = call + 1, None, "open"
         else:
             last = b.handle(t, f"eval{call}", caller_id=CALLER)
+            now = asked_from(last.action, last.speech)
+            waiting = waiting if last.action in REASK and now == "open" else now   # as Brain._understand
+    b.eval_asked = waiting
     code = next((x["code"] for x in b.store.active()), "0000")
     heard = row["heard"].format(code=code, spaced=" ".join(code), words=" ".join(WORDS[int(c)] for c in code))
     return b, call, last, heard
@@ -105,9 +110,9 @@ def context_rows(rows: list[dict], intents=None) -> list[dict]:
     workdir = tempfile.mkdtemp(prefix="understand-ctx-")
     out = []
     for r in rows:
-        _, _, last, heard = _replay(r, intents, workdir)
-        action, speech = (last.action, last.speech) if last else (None, CONTEXTS["open"]["she_said"])
-        out.append({"id": r["id"], "source": r["source"], "asked": asked_from(action, speech), "she_said": speech,
+        b, _, last, heard = _replay(r, intents, workdir)
+        speech = last.speech if last else CONTEXTS["open"]["she_said"]
+        out.append({"id": r["id"], "source": r["source"], "asked": b.eval_asked, "she_said": speech,
                     "heard": heard, "acts": [r["act"]], "slots": r.get("slots", {})})
     return out
 

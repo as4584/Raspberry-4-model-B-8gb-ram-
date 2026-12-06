@@ -695,6 +695,7 @@ PLAIN = {"cancel": "I need to cancel my appointment.", "referred": "My friend sa
 
 
 BOOKING_ACTS = ("book", "give_day_time", "availability")
+REASK = ("unknown", "repeat", "lost", "filler", "presence")   # she asked them to say it again
 
 
 def _cap(name: str) -> str:
@@ -733,6 +734,7 @@ class Brain:
         self.understander = understander          # plan S3: logged; acted on only with route=True
         self.route = route
         self.understood: dict = {}                # session -> last Understanding
+        self._asked: dict[str, str] = {}          # session -> what she is waiting for (survives a re-ask)
         self.tz = ZoneInfo(timezone_name)
         self.profile = profile or {}
         self.hours = hours if hours is not None else (self.profile.get('hours_parsed') or DEFAULT_HOURS)
@@ -872,6 +874,9 @@ class Brain:
             return None, None
         speech = self._last_speech.get(s)
         asked = asked_from(self._last.get(s), speech)
+        if self._last.get(s) in REASK and asked == "open":
+            asked = self._asked.get(s, "open")            # "Sorry, say that again?" - still waiting for the same thing
+        self._asked[s] = asked
         try:
             u = self.understander.understand(asked, speech or OPEN_SPEECH, utterance)
         except Exception:

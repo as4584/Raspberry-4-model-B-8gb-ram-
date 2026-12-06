@@ -165,7 +165,20 @@ def load_knowledge(env,intents):
         log.warning('knowledge unavailable',exc_info=True)
         return None
 
-def select_dialogue_factory(env, store, require_caller_id: bool, load_intents=None, profile=None) -> tuple[Callable[[],object],str]:
+def load_understander_from(env, load_understander=None):
+    """The Understander (plan S3) when UNDERSTANDER_DIR is set and loads; None otherwise. Off by default:
+    UNDERSTANDER_ROUTE=1 additionally lets it route turns (otherwise shadow, labels logged only)."""
+    if not env.get('UNDERSTANDER_DIR'):return None
+    try:
+        if load_understander is None:
+            from receptionist.understander import load as load_understander
+        return load_understander(env['UNDERSTANDER_DIR'])
+    except Exception:
+        log.warning('understander unavailable, brain runs without it',exc_info=True)
+        return None
+
+def select_dialogue_factory(env, store, require_caller_id: bool, load_intents=None, profile=None,
+                            load_understander=None) -> tuple[Callable[[],object],str]:
     """The tiny-model Brain when BRAIN_DIR holds a loadable bundle; otherwise the rule Dialogue."""
     if env.get('BRAIN_DIR'):
         try:
@@ -176,8 +189,10 @@ def select_dialogue_factory(env, store, require_caller_id: bool, load_intents=No
             knowledge=load_knowledge(env,intents)
             from receptionist.notify import webhook_notifier
             notify=webhook_notifier(env)
+            understander=load_understander_from(env,load_understander)
+            route=understander is not None and env.get('UNDERSTANDER_ROUTE')=='1'
             return (lambda: Brain(store,intents=intents,require_caller_id=require_caller_id,profile=profile,
-                                  knowledge=knowledge,on_message=notify)),'brain'
+                                  knowledge=knowledge,on_message=notify,understander=understander,route=route)),'brain'
         except Exception:
             log.warning('brain unavailable, using rule dialogue',exc_info=True)
     return (lambda: Dialogue(store,require_caller_id=require_caller_id)),'rules'

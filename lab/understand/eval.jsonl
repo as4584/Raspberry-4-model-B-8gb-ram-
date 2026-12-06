@@ -70,3 +70,6 @@
 {"id": "op16", "source": "fresh", "context": [], "heard": "That's all I needed, thanks, bye.", "act": "goodbye", "expect": {"action_in": ["goodbye", "hangup"]}}
 {"id": "op17", "source": "fresh", "context": [], "heard": "Can I just talk to someone, please?", "act": "want_human", "expect": {"action_in": ["handoff", "ask_name", "ask_message"]}}
 {"id": "op18", "source": "fresh", "context": [], "heard": "Is Alex there? I'd rather speak to him directly.", "act": "want_human", "expect": {"action_in": ["handoff", "ask_name", "ask_message"]}}
+{"id": "nc07", "source": "simcall-replay", "context": ["Can I book Thursday at 10 am?", "Yes", "It's Jenna."], "heard": "Oh, almost, it's actually Gina with a G.", "act": "correct_name", "slots": {"name": "Gina"}, "expect": {"name": "Gina"}}
+{"id": "nm13", "source": "simcall-replay", "context": ["Can I book Friday at 2 pm?", "Yes", "for a sheet."], "heard": "Just put Ray. or a wine.", "act": "give_name", "slots": {"name": "Ray"}, "expect": {"name": "Ray"}}
+{"id": "op19", "source": "simcall-replay", "context": [], "heard": "Hey! So I run a food truck. and I'm thinking about killing her website. Walmart, what are we talking?", "act": "ask_price", "expect": {"says_any": ["thousand"]}}

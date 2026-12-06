@@ -61,3 +61,13 @@ def test_the_log_has_labels_not_words(tmp_path, caplog):
     text = caplog.text
     assert "understander" in text and "affirm" in text
     assert "Secretname" not in text and "Mike" not in text and "Wednesday" not in text
+
+
+def test_a_re_ask_keeps_what_she_is_waiting_for(tmp_path):
+    # Sim call 2026-12-05: after "Sorry, I didn't quite catch that" at the name question, the context fell
+    # back to "open", so the next try at a name was read as a new request.
+    rec = Recorder()
+    b = brain(tmp_path, "a", understander=rec)
+    for t in ["Can I book Wednesday at 2 pm?", "Yes", "for a sheet.", "Just put Ray."]:
+        b.handle(t, "call1", caller_id=CALLER)
+    assert [a for a, _, _ in rec.seen] == ["open", "confirm", "name", "name"]

@@ -127,3 +127,31 @@ def test_every_answer_sentence_is_prewarmed():
             assert set(split_sentences(text)) <= phrases
     from receptionist.brain import REAL_PERSON
     assert set(split_sentences(REAL_PERSON)) <= phrases
+
+
+def test_understander_is_off_unless_configured_and_routes_only_when_asked(tmp_path):
+    from receptionist.server import select_dialogue_factory
+    class Fake:
+        def classify(self, t): return "book", 0.9
+    store = BookingStore(str(tmp_path / "s.sqlite"))
+    made = []
+    load_u = lambda d: made.append(d) or "U"
+    f, _ = select_dialogue_factory({"BRAIN_DIR": "x"}, store, False, load_intents=lambda d: Fake(), load_understander=load_u)
+    assert f().understander is None and not made                      # live default: no understander at all
+    f, _ = select_dialogue_factory({"BRAIN_DIR": "x", "UNDERSTANDER_DIR": "u"}, store, False,
+                                   load_intents=lambda d: Fake(), load_understander=load_u)
+    assert f().understander == "U" and f().route is False and made == ["u"]   # shadow: logged only
+    f, _ = select_dialogue_factory({"BRAIN_DIR": "x", "UNDERSTANDER_DIR": "u", "UNDERSTANDER_ROUTE": "1"}, store, False,
+                                   load_intents=lambda d: Fake(), load_understander=load_u)
+    assert f().route is True
+
+
+def test_a_broken_understander_bundle_keeps_the_brain(tmp_path):
+    from receptionist.server import select_dialogue_factory
+    class Fake:
+        def classify(self, t): return "book", 0.9
+    def boom(d): raise FileNotFoundError(d)
+    store = BookingStore(str(tmp_path / "s.sqlite"))
+    f, kind = select_dialogue_factory({"BRAIN_DIR": "x", "UNDERSTANDER_DIR": "u", "UNDERSTANDER_ROUTE": "1"}, store, False,
+                                      load_intents=lambda d: Fake(), load_understander=boom)
+    assert kind == "brain" and f().understander is None and f().route is False

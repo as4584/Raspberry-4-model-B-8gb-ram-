@@ -88,6 +88,7 @@ def serve_lab(code: str, port: int, lab: str, notify_port: int, cal_token: str, 
     # Every warning/error/traceback of her server goes to a file the grader reads per call.
     logging.basicConfig(level=logging.WARNING, filename=f"{lab}/server.log",
                         format="%(created).3f %(levelname)s %(name)s %(message)s")
+    logging.getLogger("receptionist.brain").setLevel(logging.INFO)   # understander labels (never words)
     import uvicorn
     from receptionist.server import Settings, create_app
     app = create_app(Settings(db_path=f"{lab}/lab.sqlite", dev_allow_unsigned=True, wss_url="wss://localhost/twilio/media"))
@@ -235,17 +236,19 @@ class Call:
         except Exception as exc:
             for b in books:
                 b["in_calendar"] = f"feed error {type(exc).__name__}"
-        errors = []
+        errors, understood = [], []
         try:
             for line in Path(f"{LAB}/server.log").read_text(errors="replace").splitlines():
                 ts = line.split(" ", 1)[0]
+                if ts.replace(".", "").isdigit() and float(ts) >= self.t0 and " understander asked=" in line:
+                    understood.append(line.split(" understander ", 1)[1][:200])     # labels only
                 if ts.replace(".", "").isdigit() and float(ts) >= self.t0 and (" ERROR " in line or " CRITICAL " in line
                                                                                or "Traceback" in line or "Exception" in line):
                     errors.append(line[:300])
         except OSError:
             pass
         return {"bookings": books, "messages": msgs, "alerts": [a for a in ALERTS if a["_t"] >= self.t0],
-                "server_errors": errors, "since": since}
+                "server_errors": errors, "understood": understood, "since": since}
 
 
 ALERTS: list[dict] = []
