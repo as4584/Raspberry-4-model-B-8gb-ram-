@@ -143,7 +143,10 @@ def main() -> None:
     def one(job):
         c, act, seed = job
         try:
-            rows = parse(ask_claude(prompt(c, act, a.per, seed), a.model), c, act, banned)
+            out = ask_claude(prompt(c, act, a.per, seed), a.model)
+            rows = parse(out, c, act, banned)
+            if not rows:                               # e.g. a usage-limit notice instead of JSON
+                print(f"no rows from: {out.strip()[:200]!r}", file=sys.stderr, flush=True)
         except subprocess.TimeoutExpired:
             rows = []
         with lock, open(a.out, "a", encoding="utf-8") as f:

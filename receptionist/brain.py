@@ -687,12 +687,51 @@ class _Call:
     offered: list[datetime] = field(default_factory=list)
 
 
+# Understander routing (plan S3): when the model is sure, the rules hear the plain phrasing they already handle,
+# so confirm-before-commit, caller-ID auth and digit parsing still run. None = keep the caller's words.
+SURE = {"affirm": 0.85, "negate": 0.8}
+PLAIN = {"cancel": "I need to cancel my appointment.", "referred": "My friend said to call you.",
+         "want_human": "Can I talk to a person?", "ask_hours": "What are your hours?"}
+
+
+BOOKING_ACTS = ("book", "give_day_time", "availability")
+
+
+def _cap(name: str) -> str:
+    """The rules read names by their capital letter; ASR case is noise ("mike" is Mike)."""
+    return " ".join(w[:1].upper() + w[1:] for w in name.split())
+
+
+def canonical(asked: str, u, said: str) -> str | None:
+    if asked == "message":
+        return None                                   # the caller's words are the message itself
+    top, conf, name = u.top, u.confidence, u.slots.get("name")
+    name = _cap(name) if name else None
+    if asked == "name_check" and u.has("correct_name") and name and conf >= 0.6:
+        return f"Wait, it's {name}."
+    if asked == "name" and name and (u.has("give_name") or top in ("affirm", "give_name")) and conf >= 0.6:
+        return f"It's {name}."
+    if asked == "name" and not name and top in ("affirm", "unclear") and conf >= 0.6:
+        return "Okay."                                # "Yay." is not a name: she asks for it again
+    if asked == "code" and top == "give_code" and len(u.slots.get("digits", "")) == 4:
+        return u.slots["digits"]
+    if asked in ("confirm", "which_time") and top in SURE and conf >= SURE[top] and len(u.acts) == 1:
+        return "Yes." if top == "affirm" else "No."
+    if top in PLAIN and conf >= 0.7:
+        return PLAIN[top]
+    day, at = u.slots.get("day"), u.slots.get("time")
+    if asked in ("open", "anything_else") and top in BOOKING_ACTS and conf >= 0.7 and day:
+        return f"Can I book {day}{f' at {at}' if at else ''}?"
+    return None
+
+
 class Brain:
     def __init__(self, store: BookingStore, intents, timezone_name: str = "America/New_York",
                  hours=None, profile: dict | None = None, require_caller_id: bool = False, clock=None, knowledge=None,
-                 seed: int | None = None, on_message=None, understander=None):
+                 seed: int | None = None, on_message=None, understander=None, route: bool = False):
         self.store, self.intents = store, intents
-        self.understander = understander          # plan S3: shadow only - logged, not yet acted on
+        self.understander = understander          # plan S3: logged; acted on only with route=True
+        self.route = route
         self.understood: dict = {}                # session -> last Understanding
         self.tz = ZoneInfo(timezone_name)
         self.profile = profile or {}
@@ -819,11 +858,12 @@ class Brain:
     # ---- the conversation ----------------------------------------------------------
     def handle(self, utterance: str, session_id: str, caller_id: str | None = None) -> Reply:
         u, asked = self._understand(utterance, session_id)
-        r = self._turn(utterance, session_id, caller_id)
+        plain = canonical(asked, u, utterance) if u is not None and self.route else None
+        r = self._turn(plain or utterance, session_id, caller_id)
         if u is not None:
             # Labels only: the caller's words and slot values never reach the log.
-            log.info("understander asked=%s acts=%s slots=%s brain=%s", asked,
-                     ",".join(f"{a}:{p:.2f}" for a, p in u.acts), ",".join(sorted(u.slots)), r.action)
+            log.info("understander asked=%s acts=%s slots=%s routed=%s brain=%s", asked,
+                     ",".join(f"{a}:{p:.2f}" for a, p in u.acts), ",".join(sorted(u.slots)), bool(plain), r.action)
         return r
 
     def _understand(self, utterance: str, s: str):

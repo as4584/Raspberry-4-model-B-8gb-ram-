@@ -67,7 +67,19 @@ def _brain(db: str, intents):
         from receptionist.server import load_knowledge
         knowledge = load_knowledge(os.environ, intents)
     return Brain(BookingStore(db), intents=intents, clock=lambda: NOW, knowledge=knowledge,
-                 profile=load_profile(str(ROOT / "deploy" / "business_profile.json")), on_message=lambda m: None)
+                 profile=load_profile(str(ROOT / "deploy" / "business_profile.json")), on_message=lambda m: None,
+                 understander=_understander(), route=os.environ.get("UNDERSTANDER_ROUTE") == "1")
+
+
+_U = []
+
+
+def _understander():
+    """UNDERSTANDER_DIR=bundle adds the student (shadow); UNDERSTANDER_ROUTE=1 lets it route."""
+    if os.environ.get("UNDERSTANDER_DIR") and not _U:
+        from receptionist.understander import load
+        _U.append(load(os.environ["UNDERSTANDER_DIR"]))
+    return _U[0] if _U else None
 
 
 def _replay(row: dict, intents, workdir: str):
@@ -121,7 +133,8 @@ def score(rows: list[dict], intents=None) -> dict:
             fails.append({"id": r["id"], "act": r["act"], "heard": r["heard"], "why": bad})
         else:
             s[0] += 1
-    return {"intents": kind, "n": len(rows), "pass_rate": round(1 - len(fails) / len(rows), 3),
+    return {"intents": kind, "understander": os.environ.get("UNDERSTANDER_DIR", "-"),
+            "route": os.environ.get("UNDERSTANDER_ROUTE") == "1", "n": len(rows), "pass_rate": round(1 - len(fails) / len(rows), 3),
             "by_source": {k: f"{p}/{n}" for k, (p, n) in by.items()}, "failures": fails}
 
 
